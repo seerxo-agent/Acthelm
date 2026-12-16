@@ -37,7 +37,8 @@ in-memory signer's nonces died with it, so a store starts with {"created": <sign
 retried by the gateway) while now - created <= 2 * CLOCK_SKEW_S, the window the in-memory signer kept a nonce; any
 request it accepted is stale by then. The first deploy, or a wiped volume, pauses reviews for about ten minutes. This
 assumes the old signer stopped before the store was created (compose recreates the container). The index is read
-once at start: the store serves one signer process at a time.
+once at start, so one signer process holds an exclusive lock on <store>.owner for its lifetime; a second
+process on the same store refuses every request (503).
 
 Usage (container): python -m app.review_signer
 """
@@ -159,6 +160,7 @@ class Signer:
         self.nonces: dict[str, float] = {}
         self.nonces_created: float | None = None     # the store's creation stamp: the transition fence
         self.nonces_loaded = self.nonce_store is None
+        self.nonce_owner: int | None = None          # held for the process lifetime: one signer per store
         self.lock = threading.Lock()
         self.log_lock = threading.Lock()   # one record at a time: a failed write's truncate must not cut another
 
@@ -194,6 +196,18 @@ class Signer:
 
     def _load_nonces(self) -> bool:
         """Load bounded nonce state, retaining only unexpired records."""
+        if self.nonce_owner is None:
+            # The index lives in memory, so only one process may use a store. A sibling file is locked because
+            # compaction replaces the store's inode. A second signer on the same store refuses every request.
+            owner = self._open_log(self.nonce_store.with_name(self.nonce_store.name + ".owner"))
+            if owner is None:
+                return False
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(owner)
+                return False
+            self.nonce_owner = owner
         fd = self._open_log(self.nonce_store, os.O_RDWR)
         if fd is None:
             return False

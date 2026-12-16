@@ -315,8 +315,29 @@ def store_at(d: Path, created=NOW - timedelta(days=1), lines=()) -> Path:
     return path
 
 
+LIVE = {}
+
+
 def durable(k, reasoner, store, clock=None):
-    return rs.Signer(str(k["reviewer"][0]), k["gateway"][1], reasoner, clock=clock or Clock(), nonce_store=str(store))
+    """A signer process on `store`. A restart: the previous process on the store has exited, releasing its lock."""
+    old = LIVE.pop(str(store), None)
+    if old is not None and old.nonce_owner is not None:
+        os.close(old.nonce_owner)
+    LIVE[str(store)] = s = rs.Signer(str(k["reviewer"][0]), k["gateway"][1], reasoner, clock=clock or Clock(),
+                                     nonce_store=str(store))
+    return s
+
+
+def test_a_second_live_signer_on_the_same_store_refuses(k, tmp_path):
+    store, clock = store_at(tmp_path), Clock()
+    first = durable(k, Reasoner(), store, clock)
+    assert first.handle(request(k))[0] == 200
+    second = rs.Signer(str(k["reviewer"][0]), k["gateway"][1], Reasoner(), clock=clock, nonce_store=str(store))
+    before = store.read_bytes()
+    assert second.handle(request(k, packet(nonce="b" * 32)))[0] == 503      # its index could miss first's nonces
+    assert "nonce store" in second.key_ready()
+    assert store.read_bytes() == before
+    assert first.handle(request(k, packet(nonce="c" * 32)))[0] == 200       # the owner keeps working
 
 
 def test_a_used_nonce_is_refused_after_a_restart(k, tmp_path):
