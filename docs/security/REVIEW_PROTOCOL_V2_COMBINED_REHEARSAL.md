@@ -1,9 +1,114 @@
 # Combined V2 cutover rehearsal
 
-Both records below predate the change to refuse incomplete nonce records. The signer source has changed.
-The updated signer needs a new native build and coordinated rehearsal before these checks can be claimed for it.
+This file holds three separate records. The first is the rehearsal of this release, including its signer, which
+refuses incomplete nonce records and allows one signer process per nonce store. The other two are earlier rehearsals
+of candidates 99a9382 and 9e05848, kept unchanged as historical evidence. They do not certify this release.
 
-## Historical record: candidate 99a9382
+## Rehearsal of this release
+
+Tested commit: `38e059ce7c4e705116afac6d0397d28a5e4f7813`
+
+Tested tree: `23b7941db40a9adb4305f8bdafd793a8096b3410`
+
+This release differs from the tested commit only in this file. The rehearsed inputs, by full Git blob ID. "Changed"
+means the file differs from the base `d8342f76a7b80e8fbebd6999e1b140acfd370d79`; its `index` line in the release
+diff carries an abbreviated form of this ID. An unchanged file has no `index` line.
+
+| File | Blob | Versus base |
+|---|---|---|
+| `app/__init__.py` | `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391` | unchanged |
+| `app/redact.py` | `0b72abecbe549a176e68f051fec085ca5071b289` | unchanged |
+| `app/release_gateway.py` | `b0ba0c1276d7364328b3629637df8b2b23c53445` | changed |
+| `app/release_gateway_service.py` | `926a71b48aff1d79ea7187892e69909244ac85cc` | changed |
+| `app/release_host.py` | `c115ce9c7812565cc7255a497e32a05550f4b589` | unchanged |
+| `app/review_signer.py` | `b223aea312f8364a202a1a1d68a9937d7bd39afc` | changed |
+| `Dockerfile` | `7a60b3dcb4b10547ec9c237a799b58d7090b54ce` | changed |
+| `docker-compose.yml` | `22dd9cbbbee608051d60408b9482d84a82f152d6` | changed |
+| `scripts/install-release-bundle.py` | `b312e34aa7a18fc3b929e576df2400d343550c9b` | unchanged |
+| `scripts/verify-review-signer.py` | `7ac9f253245988352cc82966ce02ef04adcde143` | changed |
+| `scripts/rehearse-review-signer.py` | `c4d942df992250fd6e6139b7c5537af4af842474` | changed |
+| `scripts/verify-signer-provenance.py` | `b67b976e0b9a46bef37a9a98b131bd0b077b34e0` | changed |
+| `scripts/activate-review-signer.py` | `75b5e9573acdd96744c63a51d1294558dfa12453` | changed |
+| `scripts/check-signer-cutover.py` | `fc90e5189added35397238f130f46feb0bc7f11a` | changed |
+
+Native signer image, built on the production architecture from the tested commit:
+`sha256:b2b4fd71c1e40c4ad5833fbaba872f4e1b0c51d71ec37fbb0f8f7fca77f0c76a`.
+
+### Native build, smoke and signer integration (Linux x86_64, the image above)
+
+Log SHA256: `9bb70fd4a6e36c1f0fa984380c3a99fa5ffb0e83a0473f32b074682b800dc2ef` (smoke log
+`6d9fbe240780aa15932a168cbe89b9aeb3b27e2b9a4e7b060c05b0b4bc4cb5e4`)
+
+```text
+NATIVE SOCKET: PASS
+MISSING AUDIT RECIPIENT REFUSAL (HTTP 503): PASS
+NON-ROOT UID 10002: PASS
+KERNEL ISOLATION: PASS
+LEGACY PACKET REFUSAL: PASS
+NONCE TRANSITION REFUSAL: PASS
+NONCE TRANSITION RECOVERY: PASS
+SIGNED V2 APPROVAL: PASS
+NONCE REPLAY REFUSAL: PASS
+SIGNED REJECTION ENFORCEMENT: PASS
+INVALID OUTPUT REFUSAL: PASS
+FOUNDER AND OPERATOR EXACT RECOVERY: PASS
+TAMPER AND UNAUTHORIZED RECIPIENT REFUSAL: PASS
+UNKNOWN-FORMAT SECRET ABSENT FROM LOG: PASS
+LOG CONFIDENTIALITY: PASS
+SIGNER INTEGRATION REHEARSAL: PASS
+```
+
+### Nonce store and readiness tests
+
+Incomplete-record refusal, one process per store, the startup refusal and the gateway's bounded wait.
+
+Log SHA256: `e0789ba0c09bfdab175203d6d46ede3a4663b07228725f77c2eccea9581a93e6`
+
+```text
+40 passed
+```
+
+### Coordinated cutover (base `d8342f76a7b80e8fbebd6999e1b140acfd370d79` to the tested commit)
+
+Log SHA256: `a175f3880d009f032d694013070c3d92f2ca19a4824bd4a11345b62a17baf15a`
+
+```text
+V1 BASELINE BUNDLES: PASS
+REAL SYSTEMD FENCE: PASS
+INTERRUPTED MIXED STATE: PASS
+FORWARD RECOVERY: PASS
+EXACT BUNDLE SOURCE PARITY: PASS
+LEDGER PRESERVATION: PASS
+WRONG SIGNER BLOCKED: PASS
+LEGACY PACKET REFUSAL: PASS
+NONCE TRANSITION REFUSAL: PASS
+NONCE TRANSITION RECOVERY: PASS
+SIGNED V2 APPROVAL: PASS
+NONCE REPLAY REFUSAL: PASS
+SIGNED REJECTION ENFORCEMENT: PASS
+INVALID OUTPUT REFUSAL: PASS
+FOUNDER AND OPERATOR EXACT RECOVERY: PASS
+TAMPER AND UNAUTHORIZED RECIPIENT REFUSAL: PASS
+UNKNOWN-FORMAT SECRET ABSENT FROM LOG: PASS
+LOG CONFIDENTIALITY: PASS
+SIGNER INTEGRATION REHEARSAL: PASS
+COORDINATED ACCEPTANCE: PASS
+SCHEDULING RESTORATION: PASS
+BUNDLE REHEARSAL: PASS
+```
+
+### Evidence boundaries
+
+- The signer build, smoke and integration ran natively on Linux x86_64.
+- The coordinated rehearsal ran in an isolated ARM Linux VM with systemd, using the exact image above under amd64
+  emulation, a fixture pack of exactly the base and tested commits
+  (sha256 `8c1db81afd722d83f359f4792d070d7032c4e15baa208ca920cffecf16d7c0c1`), and the unchanged rehearsal harness
+  (sha256 `6b67ffc1df2e33646a7256c81c802ef9926ddd80735c818ce9edaad7eee23bf0`).
+- Disposable keys, systemd units and a post-apply ledger fixture were used.
+- The rehearsal did not perform a production apply or a live production signer replacement.
+- Production review, signed provenance and activation remain mandatory.
+
+## Historical record: candidate 99a9382 (does not certify this release)
 
 Tested commit: `5e837e66fdcb04d4acca18f13de7cf5204b98a7c`
 
