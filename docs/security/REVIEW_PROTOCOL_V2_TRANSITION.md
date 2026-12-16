@@ -189,8 +189,9 @@ Plaintext metadata lists at most the first 50 findings
 (MAX_FINDINGS); finding_count and findings_truncated record
 any excess. The sealed answer is never cut: a signed
 rejection keeps every reason. A reasoner response over
-1,000,000 bytes (MAX_ANSWER) is no answer: nothing is signed
-or recorded, as when the reasoner cannot be reached.
+1,000,000 bytes (MAX_ANSWER) is an invalid answer: nothing is
+signed, and its first MAX_ANSWER bytes are sealed into the
+log like any invalid answer's, marked INVALID.
 
 A finding must name a path diff_paths resolves. A file whose
 name Git had to quote in the diff header (unusual characters)
@@ -199,8 +200,10 @@ invalid: it is not signed, and the gateway records
 REVIEW_UNKNOWN and counts it as a rejection. Its claim,
 location and reason code are sealed into the log like any
 invalid answer's. If sealing an invalid answer fails, its
-content is lost but its metadata is still recorded, marked
-answer_not_sealed; if the write itself fails, the signer's
+claim text is lost but its metadata is still recorded, marked
+answer_not_sealed, with the answer's sha256, its size, and any
+verdict, kind and reason code on the allowlist; if the write
+itself fails, the signer's
 502 answer says so. Such a release is never approved by that
 answer.
 
@@ -214,11 +217,15 @@ OpenSSL silently uses only the first. Anything missing,
 unsigned, wrongly signed, added, substituted, expired,
 not-yet-valid or unparseable answers 503 before the model is
 asked. The file is checked again when the record is written.
-A failed encryption, including one unusable certificate,
-signs nothing and records no accepted review. An answer that
-was already invalid still leaves its metadata, marked
-answer_not_sealed. Plaintext claims and raw responses are
-never written.
+A failed encryption, including one unusable certificate, never
+lets an approval through: an approval with no valid recipient
+at record time is not recorded and so not signed. A rejection
+whose claims cannot be sealed is still recorded, marked
+answer_not_sealed, with its verdict, finding kinds, reason
+codes and locations, and is signed, so the release is refused
+and why is kept. Only its free-text claims are lost. An answer
+that was already invalid leaves its metadata the same way.
+Plaintext claims and raw responses are never written.
 
 The signer holds no decryption key. Each audit private key
 stays with its holder, off the server.

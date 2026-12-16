@@ -27,7 +27,9 @@ The signer holds no decryption key. This is encrypted retention, not the absence
 recipient's private key can read every answer sealed to it, and a compromised signer runtime sees answers in plaintext
 before they are sealed. An answer that fails validation is never signed; it is sealed the same way. Plaintext claims, the reasoner's
 response envelope, prompts and the diff are never persisted.
-If a valid verdict cannot be recorded, nothing is signed. Standard library only.
+If a valid verdict cannot be recorded, nothing is signed. A rejection whose claims cannot be sealed is recorded without
+them (verdict, kinds, reason codes, locations; marked answer_not_sealed) and signed; an approval never is. Standard
+library only.
 
 Nonces survive restarts: each authenticated nonce is appended and fsynced to NONCE_STORE (0600, the same volume)
 before the reasoner is asked, so a request interrupted by a crash stays used. A store that cannot be read or holds a
@@ -77,8 +79,27 @@ OPENSSL_TIMEOUT_S = 30
 MIN_RECIPIENTS = 2
 
 
+class AnswerTooLarge(ValueError):
+    def __init__(self, prefix: bytes):
+        super().__init__("the reasoner's response is too large")
+        self.prefix = prefix
+
+
+def _allowlisted(answer) -> tuple:
+    """An invalid answer's verdict and (kind, reason_code) pairs, only values on the allowlist; never its text."""
+    if not isinstance(answer, dict):
+        return None, []
+    verdict = answer.get("verdict") if answer.get("verdict") in ("APPROVE", "REJECT") else None
+    found = answer.get("findings") if isinstance(answer.get("findings"), list) else []
+    reasons = [[f["kind"], f["reason_code"]] for f in found[:MAX_FINDINGS]
+               if isinstance(f, dict) and isinstance(f.get("kind"), str)
+               and f.get("reason_code") in rg.REASON_CODES.get(f["kind"], ())]
+    return verdict, reasons
+
+
 class SealFailed(Exception):
-    """The answer could not be encrypted: nothing is signed. Only an already invalid answer leaves its metadata."""
+    """The answer could not be encrypted. An approval is then not signed; a rejection or an invalid answer keeps its
+    metadata, marked answer_not_sealed."""
 
 
 def _certificates(recipients: bytes) -> list[bytes]:
@@ -330,6 +351,12 @@ class Signer:
             self.nonces[packet["nonce"]] = stamp
         try:
             result = self.ask(rg.reasoner_request(packet, self.provider, REVIEW_TIMEOUT_S))
+        except AnswerTooLarge as error:   # an answer, though not a usable one: recorded (its prefix sealed), never signed
+            kept = self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
+                                        "verdict": "INVALID", "packet_sha256": None},
+                               {"response_too_large": True, "prefix": error.prefix.decode("utf-8", "replace")}, None)
+            return 502, {"error": "the reviewer's answer is too large; nothing signed"
+                                  + ("" if kept else "; the answer could not be recorded")}
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
@@ -353,8 +380,9 @@ class Signer:
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
         """Persist the audit record before signing: metadata in plaintext (for an approval, its whole answer), any
         other exact answer only sealed to the founder-authorized recipients (the record names their file's sha256). No
-        recipients, or a failed seal: a verdict is not recorded and so not signed; an invalid answer, never signed anyway, keeps its metadata and is
-        marked answer_not_sealed."""
+        recipients: an approval is not recorded and so not signed. A failed seal is marked answer_not_sealed: a rejection
+        keeps its verdict, kinds, reason codes and locations and is signed; an invalid answer, never signed, keeps its
+        digest, size and allowlisted verdict and reason codes."""
         if self.findings_log is None:
             return True
 
@@ -364,7 +392,7 @@ class Signer:
         count = 0
         recipient = audit_recipient(*self.audit)    # read again: the record binds the file actually used
         invalid = att["verdict"] == "INVALID"
-        if recipient is None and not invalid:
+        if recipient is None and att["verdict"] == "APPROVE":
             return False
 
         if invalid:
@@ -424,9 +452,15 @@ class Signer:
                     raise SealFailed("no recipients")
                 entry["finding_claims_cms"] = seal_answer(output, recipient[0])
             except SealFailed:
-                if not invalid:
-                    return False
+                # Never lose why a release was refused. A rejection keeps its verdict, kinds, reason codes and
+                # locations in plaintext; only the free-text claims are lost. An invalid answer keeps its digest, its
+                # size, and any verdict, kinds and reason codes on the allowlist. No claim text is ever kept in plaintext.
                 findings.append("answer_not_sealed")
+                if invalid and output is not None:
+                    plain = json.dumps(output).encode()
+                    entry["answer_sha256"] = hashlib.sha256(plain).hexdigest()
+                    entry["answer_bytes"] = len(plain)
+                    entry["answer_verdict"], entry["answer_reasons"] = _allowlisted(output)
         with self.log_lock:
             return self._append(entry)
 
@@ -452,7 +486,10 @@ class Signer:
                     os.ftruncate(fd, start)
                     os.fsync(fd)
                 except OSError:
-                    pass
+                    if path is not None and path == self.nonce_store:
+                        # The rollback is unproven: reload the store before its next use. A partial line left behind
+                        # makes the load, and so every later request, refuse (503) until an operator repairs it.
+                        self.nonces_loaded = False
                 raise
             return True
         except OSError:
@@ -533,7 +570,7 @@ def reasoner_ask(url: str):
         with urllib.request.urlopen(req, timeout=REVIEW_TIMEOUT_S + 60) as resp:
             data = resp.read(MAX_ANSWER + 1)
             if len(data) > MAX_ANSWER:
-                raise ValueError("the reasoner's response is too large")
+                raise AnswerTooLarge(data[:MAX_ANSWER])
             return json.loads(data)
     return ask
 

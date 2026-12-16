@@ -797,7 +797,7 @@ def test_bad_recipients_stop_before_the_model(k, tmp_path, kind):
     assert not log.exists() or log.read_text() == ""
 
 
-def test_a_failed_seal_records_nothing_and_signs_nothing(k, tmp_path, monkeypatch):
+def test_a_failed_seal_keeps_the_rejections_reasons_and_signs_it(k, tmp_path, monkeypatch):
     log = tmp_path / "findings.jsonl"
     real, seals = rs.subprocess.run, []
 
@@ -809,8 +809,11 @@ def test_a_failed_seal_records_nothing_and_signs_nothing(k, tmp_path, monkeypatc
         return real(argv, *a, **kw)
     monkeypatch.setattr(rs.subprocess, "run", broken)
     status, answer = signer(k, Reasoner(verdict="REJECT"), findings_log=str(log)).handle(request(k))
-    assert status == 502 and "attestation" not in answer and "signature" not in answer and len(seals) == 2
-    assert not log.exists() or log.read_text() == ""
+    assert status == 200 and answer["attestation"]["verdict"] == "REJECT" and len(seals) == 2
+    entry = json.loads(log.read_text())                  # why the release was refused survives; claim text does not
+    assert entry["verdict"] == "REJECT" and entry["finding_claims_cms"] is None
+    assert entry["findings"][-1] == "answer_not_sealed" and entry["finding_reasons"] and entry["finding_locations"]
+    assert "line 1" not in log.read_text()
     for out in (b"", b"line 1 adds x without a check", b'-----BEGIN CMS-----\n["line 1 adds x without a check"]'):
         monkeypatch.setattr(rs.subprocess, "run", lambda argv, *a, o=out, **kw: (
             subprocess.CompletedProcess(argv, 0, o, b"") if argv[:3] == [OPENSSL, "cms", "-encrypt"]
@@ -819,14 +822,74 @@ def test_a_failed_seal_records_nothing_and_signs_nothing(k, tmp_path, monkeypatc
             rs.seal_answer(["line 1 adds x without a check"], k["recipients"].read_bytes())
 
 
-def test_a_recipient_replaced_after_startup_is_refused_at_record_time(k, tmp_path, monkeypatch):
+@pytest.mark.parametrize("verdict", ["APPROVE", "REJECT"])
+def test_a_recipient_replaced_after_startup_is_refused_at_record_time(k, tmp_path, monkeypatch, verdict):
     log = tmp_path / "findings.jsonl"
-    s = signer(k, Reasoner(verdict="REJECT"), findings_log=str(log))
+    s = signer(k, Reasoner(verdict=verdict), findings_log=str(log))
     calls = []
     real = rs.audit_recipient
     monkeypatch.setattr(rs, "audit_recipient", lambda *a: real(*a) if not calls.append(1) and len(calls) == 1 else None)
     status, answer = s.handle(request(k))
-    assert status == 502 and "signature" not in answer and (not log.exists() or log.read_text() == "")
+    if verdict == "APPROVE":                             # never an approval without its audit recipient
+        assert status == 502 and "signature" not in answer and (not log.exists() or log.read_text() == "")
+    else:                                                # a refusal still refuses, and keeps why
+        assert status == 200 and answer["attestation"]["verdict"] == "REJECT"
+        entry = json.loads(log.read_text())
+        assert entry["findings"][-1] == "answer_not_sealed" and entry["audit_recipient_sha256"] is None
+
+
+def test_an_unsealed_invalid_answer_keeps_its_digest_and_allowlisted_reasons(k, tmp_path, monkeypatch):
+    log = tmp_path / "findings.jsonl"
+    output = {"verdict": "REJECT", "fingerprint": packet()["fingerprint"],
+              "findings": [finding() | {"path": "app/not_in_this_diff.py"}]}
+    real, seals = rs.subprocess.run, []
+
+    def broken(argv, *a, **kw):
+        if argv[:3] == [OPENSSL, "cms", "-encrypt"]:
+            seals.append(1)
+            if len(seals) > 1:
+                return subprocess.CompletedProcess(argv, 1, b"", b"")
+        return real(argv, *a, **kw)
+    monkeypatch.setattr(rs.subprocess, "run", broken)
+    status, answer = signer(k, Reasoner(output=output), findings_log=str(log)).handle(request(k))
+    assert status == 502 and "signature" not in answer
+    entry = json.loads(log.read_text())
+    plain = json.dumps(output).encode()
+    assert entry["answer_sha256"] == hashlib.sha256(plain).hexdigest() and entry["answer_bytes"] == len(plain)
+    assert entry["answer_verdict"] == "REJECT"
+    assert entry["answer_reasons"] == [[finding()["kind"], finding()["reason_code"]]]
+    assert finding()["claim"] not in log.read_text()
+
+
+def test_an_oversized_answer_is_recorded_with_its_prefix_sealed_and_never_signed(k, tmp_path):
+    log = tmp_path / "findings.jsonl"
+
+    def ask(body):
+        raise rs.AnswerTooLarge(b'{"verdict": "REJECT", "findings": [' + b"x" * 64)
+    status, answer = signer(k, ask, findings_log=str(log)).handle(request(k))
+    assert status == 502 and "signature" not in answer and "too large" in answer["error"]
+    entry = json.loads(log.read_text())
+    assert entry["verdict"] == "INVALID" and entry["finding_claims_cms"].startswith("-----BEGIN CMS-----")
+    assert "xxxx" not in log.read_text()
+
+
+def test_a_failed_nonce_rollback_makes_the_signer_refuse_until_the_store_is_repaired(k, tmp_path, monkeypatch):
+    store = store_at(tmp_path)
+    s = durable(k, Reasoner(), store)
+    assert s.handle(request(k))[0] == 200
+    real_write, real_truncate = rs._write_all, os.ftruncate
+
+    def torn(fd, data):
+        os.write(fd, data[:5])                          # a partial record reaches the store, then the write fails
+        raise OSError("disk")
+    monkeypatch.setattr(rs, "_write_all", torn)
+    monkeypatch.setattr(rs.os, "ftruncate", lambda *a: (_ for _ in ()).throw(OSError("ro")))
+    assert s.handle(request(k, packet(nonce="b" * 32)))[0] == 503
+    monkeypatch.setattr(rs, "_write_all", real_write)
+    monkeypatch.setattr(rs.os, "ftruncate", real_truncate)
+    status, answer = s.handle(request(k, packet(nonce="c" * 32)))
+    assert status == 503 and "nonce store" in answer["error"]     # never appended after the partial line
+    assert not store.read_bytes().endswith(b"\n")
 
 
 def test_an_approval_has_no_sealed_claims_but_names_its_recipient(k, tmp_path):
