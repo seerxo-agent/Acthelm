@@ -1,16 +1,16 @@
 # Combined V2 cutover rehearsal
 
-This file holds two separate records. The first is the rehearsal of this release. The second is the earlier
-rehearsal of candidate 9e05848, kept unchanged as historical evidence; it does not certify this release.
+Both records below predate the change to refuse incomplete nonce records. The signer source has changed.
+The updated signer needs a new native build and coordinated rehearsal before these checks can be claimed for it.
 
-## Rehearsal of this release
+## Historical record: candidate 99a9382
 
 Tested commit: `5e837e66fdcb04d4acca18f13de7cf5204b98a7c`
 
 Tested tree: `039a302dc6b4de1529f08363471815871762fee5`
 
-This release differs from the tested commit only in this file. The rehearsed inputs, by full Git blob ID. Ten of
-them change in this release, and their `index` lines in the release diff carry abbreviated forms of these IDs. The
+Candidate 99a9382 differs from the tested commit only in this file. The rehearsed inputs, by full Git blob ID. Ten of
+them change in that candidate, and their `index` lines in the release diff carry abbreviated forms of these IDs. The
 other four (`app/__init__.py`, `app/redact.py`, `app/release_host.py`, `scripts/install-release-bundle.py`) are
 unchanged from the base, so they have no `index` line:
 

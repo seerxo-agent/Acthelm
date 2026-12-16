@@ -31,8 +31,8 @@ If a valid verdict cannot be recorded, nothing is signed. Standard library only.
 
 Nonces survive restarts: each authenticated nonce is appended and fsynced to NONCE_STORE (0600, the same volume)
 before the reasoner is asked, so a request interrupted by a crash stays used. A store that cannot be read or holds a
-corrupt record refuses every request (503) until an operator repairs it; it is never recreated over. A torn final
-line (a crash mid-append: never fsynced, so its reasoner was never asked) is cut off. Old-to-new transition: an
+corrupt record refuses every request (503) until an operator repairs it. An unterminated line is corruption:
+it could be all that remains of a durable reservation. Loading never discards it. Old-to-new transition: an
 in-memory signer's nonces died with it, so a store starts with {"created": <signer clock>} and refuses requests (503,
 retried by the gateway) while now - created <= 2 * CLOCK_SKEW_S, the window the in-memory signer kept a nonce; any
 request it accepted is stale by then. The first deploy, or a wiped volume, pauses reviews for about ten minutes. This
@@ -205,19 +205,19 @@ class Signer:
             now = self.clock().timestamp()
             created = None
             nonces = {}
-            complete = 0
-            torn = b""
+            total = 0
 
             with os.fdopen(os.dup(fd), "rb") as stream:
                 while True:
                     raw = stream.readline(MAX_NONCE_STORE_BYTES + 1)
                     if not raw:
                         break
-                    if complete + len(raw) > MAX_NONCE_STORE_BYTES:
+                    total += len(raw)
+                    if total > MAX_NONCE_STORE_BYTES:
                         return False
+                    # An interrupted append and damage to a previously fsynced record can look identical.
                     if not raw.endswith(b"\n"):
-                        torn = raw
-                        break
+                        return False
 
                     record = json.loads(raw)
                     if created is None:
@@ -237,15 +237,6 @@ class Signer:
                         if now - at <= 2 * rg.CLOCK_SKEW_S:
                             nonce = record["nonce"]
                             nonces[nonce] = max(at, nonces.get(nonce, at))
-
-                    complete += len(raw)
-
-            prefix = b'{"created": ' if created is None else b'{"at": '
-            if torn[:len(prefix)] != prefix[:len(torn)]:
-                return False
-            if torn:
-                os.ftruncate(fd, complete)
-                os.fsync(fd)
 
             if created is None:
                 created = now

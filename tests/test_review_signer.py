@@ -410,14 +410,31 @@ def test_a_failed_reservation_asks_no_one_and_leaves_the_nonce_unused(k, tmp_pat
     assert s.handle(request(k))[0] == 200 and len(reasoner.calls) == 1
 
 
-def test_a_torn_final_line_is_cut_off_and_the_store_kept(k, tmp_path):
-    store = store_at(tmp_path, lines=[{"nonce": packet()["nonce"], "at": NOW.timestamp()}])
-    with store.open("a") as f:
-        f.write('{"at": 1792411200.0, "nonce": "cd')                      # a crash mid-append, never fsynced
-    reasoner = Reasoner()
-    assert durable(k, reasoner, store).handle(request(k))[0] == 409        # the complete record still counts
-    assert durable(k, reasoner, store).handle(request(k, packet(nonce="cd" * 16)))[0] == 200
-    assert all(json.loads(line) for line in store.read_text().splitlines())
+@pytest.mark.parametrize("keep", [1, 7, -5, -1], ids=["first-byte", "prefix", "partial-nonce", "missing-newline"])
+def test_an_incomplete_nonce_record_blocks_reviews_without_repair(k, tmp_path, keep):
+    store, reasoner = store_at(tmp_path), Reasoner()
+    header = store.read_bytes()
+    used = request(k)
+    assert durable(k, reasoner, store).handle(used)[0] == 200
+    record = store.read_bytes()[len(header):]
+    damaged = header + record[:keep]
+    store.write_bytes(damaged)
+
+    for body in (used, request(k, packet(nonce="cd" * 16))):
+        status, answer = durable(k, reasoner, store).handle(body)
+        assert status == 503 and "nonce store" in answer["error"]
+        assert "reason" not in answer and "signature" not in answer
+        assert len(reasoner.calls) == 1
+        assert store.read_bytes() == damaged
+
+
+def test_an_incomplete_nonce_header_is_not_reinitialized(k, tmp_path):
+    store, reasoner = store_at(tmp_path), Reasoner()
+    damaged = b'{"created": '
+    store.write_bytes(damaged)
+    status, answer = durable(k, reasoner, store).handle(request(k))
+    assert status == 503 and "reason" not in answer
+    assert reasoner.calls == [] and store.read_bytes() == damaged
 
 
 def test_a_new_store_refuses_requests_until_an_in_memory_signers_nonces_have_expired(k, tmp_path):

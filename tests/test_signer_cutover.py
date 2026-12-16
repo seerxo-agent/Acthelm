@@ -186,6 +186,7 @@ READY_REFUSALS = {
     "old_policy": "rollback",
     "nonce_valid": None,
     "nonce_corrupt": "nonce store",
+    "nonce_incomplete": "nonce store",
     "nonce_large": "nonce store",
     "nonce_permissions": "nonce store",
     "nonce_empty": "nonce store",
@@ -218,6 +219,8 @@ def test_ready_probe(tmp_path, monkeypatch, case):
 
         if case == "nonce_corrupt":
             data += b"not-json\n"
+        elif case == "nonce_incomplete":
+            data += b'{"at": '
         elif case == "nonce_large":
             data += b"x" * review_signer.MAX_NONCE_STORE_BYTES
         elif case == "nonce_empty":
@@ -286,6 +289,8 @@ def test_ready_probe(tmp_path, monkeypatch, case):
         return
     with pytest.raises((SystemExit, rg.Refused), match=READY_REFUSALS[case]):
         exec(GATE["READY_PROBE"], {})
+    if case == "nonce_incomplete":
+        assert nonce.read_bytes() == data
 
 
 def test_the_ready_probe_runs_the_exact_image_isolated_and_refuses_on_failure():

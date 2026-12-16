@@ -404,6 +404,14 @@ counting an attempt, for at most that window per commit
 still counts toward `MAX_ATTEMPTS`. So resuming scheduling
 early cannot exhaust a candidate's attempts.
 
+An unterminated nonce-store line, including a partial header,
+blocks the cutover readiness probe. On restart the signer
+preserves the file and refuses reviews with HTTP 503. This
+is a storage fault, not the temporary startup refusal above.
+Keep scheduling paused, preserve the store and investigate
+before resuming. Never trim the tail to make the probe pass:
+it may contain a reservation already used for a review.
+
 Remove only the transition marker and its dedicated drop-ins
 after successful acceptance. Restore the previously recorded
 scheduling state; do not automatically enable new timers.
