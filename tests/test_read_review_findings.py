@@ -374,8 +374,8 @@ def test_invalid_historical_nonce_refused(nonce):
         audit_boundary.describe_prefix(encode_record(entry))
 
 
-@pytest.mark.parametrize("field", list(record(cms="sealed")))
-def test_missing_required_v2_field_never_decrypts(
+@pytest.mark.parametrize("field", list(record(cms="sealed")), ids=lambda field: str(list(record(cms="sealed")).index(field)))
+def test_v2_missing(
     reader, tmp_path, capsys, monkeypatch, field
 ):
     def forbidden(*args):
@@ -402,7 +402,7 @@ def test_missing_required_v2_field_never_decrypts(
     {"finding_count": 2},
     {"findings_truncated": True},
     {"finding_locations": [False]},
-    {"finding_lines": [0]},
+    {"finding_lines": [-1]},
     {"finding_reasons": []},
     {"finding_reasons": ["UNKNOWN_REASON"]},
     {"finding_reasons": ["CONTEXT_MISSING"]},
@@ -413,7 +413,7 @@ def test_missing_required_v2_field_never_decrypts(
     {"nonce": "invalid"},
     {"sha": "invalid"},
 ])
-def test_malformed_sealed_metadata_never_decrypts(
+def test_v2_malformed(
     reader, tmp_path, capsys, monkeypatch, extra
 ):
     def forbidden(*args):
@@ -432,7 +432,7 @@ def test_malformed_sealed_metadata_never_decrypts(
     assert json.loads(capsys.readouterr().out)["answer"] is None
 
 
-def test_cms_only_record_refused(
+def test_cms_only(
     reader, tmp_path, capsys, monkeypatch
 ):
     def forbidden(*args):
@@ -449,3 +449,21 @@ def test_cms_only_record_refused(
 
     assert reader(str(log), "unused") == 1
     assert json.loads(capsys.readouterr().out)["answer"] is None
+
+
+def test_v2_line_zero(reader, tmp_path, capsys, monkeypatch):
+    answer = {"verdict": "REJECT"}
+
+    monkeypatch.setitem(
+        reader.__globals__,
+        "open_answer",
+        lambda cms, key: answer,
+    )
+
+    entry = record(cms="sealed", finding_lines=[0])
+
+    log = tmp_path / "findings.jsonl"
+    log.write_text(json.dumps(entry) + "\n")
+
+    assert reader(str(log), "unused") == 0
+    assert json.loads(capsys.readouterr().out)["answer"] == answer

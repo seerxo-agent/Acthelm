@@ -179,7 +179,7 @@ def refused(match, fn, *args, **kwargs):
 
 # --------------------------------------------------------------------------- the autonomous path works
 
-def test_a_low_risk_release_signed_by_the_gateway_is_accepted_and_recorded(keys, policy, tmp_path):
+def test_a_low_risk_releas_68a377b112(keys, policy, tmp_path):
     m = manifest()
     rg.gateway_approve(m, policy, now=NOW, diff=DIFF)
     assert release(keys, policy, m)["sha"] == SHA
@@ -191,7 +191,7 @@ def test_a_low_risk_release_signed_by_the_gateway_is_accepted_and_recorded(keys,
     assert state["last_sequence"] == 7 and state["last_sha"] == SHA and len(state["seen"]) == 1
 
 
-def test_a_high_risk_or_migration_release_signed_by_the_founder_is_accepted(keys, policy):
+def test_a_high_risk_or_mi_a681090cd7(keys, policy):
     paths = ["migrations/versions/x.py", ".github/workflows/ci.yml"]
     m = manifest(changed_paths=paths, migration_to="abcdef012345", approver="founder")
     assert release(keys, policy, m, "founder", host=facts(changed_paths=paths))["migration_to"] == "abcdef012345"
@@ -199,7 +199,7 @@ def test_a_high_risk_or_migration_release_signed_by_the_founder_is_accepted(keys
 
 # --------------------------------------------------------------------------- replay and ordering
 
-def test_replaying_an_applied_manifest_is_refused(keys, policy, tmp_path):
+def test_replaying_an_appl_ef13f986cd(keys, policy, tmp_path):
     m = manifest()
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
@@ -210,18 +210,18 @@ def test_replaying_an_applied_manifest_is_refused(keys, policy, tmp_path):
 
 
 @pytest.mark.parametrize("sequence", [6, 5, 1])
-def test_a_sequence_at_or_below_the_last_release_is_refused(keys, policy, sequence):
+def test_a_sequence_at_or__15ae7fd00a(keys, policy, sequence):
     refused("sequence", release, keys, policy, manifest(sequence=sequence))
 
 
-def test_a_release_that_does_not_continue_from_the_applied_one_is_refused(keys, policy):
+def test_a_release_that_do_d34790c756(keys, policy):
     refused("does not continue", release, keys, policy, manifest(parent_sha=OTHER))
     refused("does not descend", release, keys, policy, manifest(), host=facts(ancestor_of_parent=False))
 
 
 # --------------------------------------------------------------------------- tampering and wrong content
 
-def test_a_manifest_changed_after_signing_is_refused(keys, policy):
+def test_a_manifest_change_d8a9ccbcc5(keys, policy):
     m = manifest()
     raw = rg.canonical(m)
     sig = rg.sign(raw, keys["gateway"][0], rg.NS_RELEASE)
@@ -230,17 +230,17 @@ def test_a_manifest_changed_after_signing_is_refused(keys, policy):
             host_facts=facts(sha=OTHER), state=STATE, now=NOW)
 
 
-def test_a_non_canonical_encoding_is_refused(keys, policy):
+def test_a_non_canonical_e_adbbce2f86(keys, policy):
     refused("canonical", release, keys, policy, manifest(), raw=json.dumps(manifest(), indent=1).encode())
 
 
-def test_the_host_recomputes_content_and_refuses_any_mismatch(keys, policy):
+def test_the_host_recomput_7c5ca0e74f(keys, policy):
     refused("different commit", release, keys, policy, manifest(), host=facts(sha=OTHER))
     refused("payload digest", release, keys, policy, manifest(), host=facts(payload_digest="0" * 64))
     refused("another repository", release, keys, policy, manifest(), host=facts(repository="evil/os"))
 
 
-def test_understating_the_changed_paths_cannot_hide_a_high_risk_change(keys, policy):
+def test_understating_the__73108167fe(keys, policy):
     # The manifest lists only harmless paths; the host's own diff also touches the deploy workflow.
     refused("changed paths differ", release, keys, policy, manifest(),
             host=facts(changed_paths=[*LOW, ".github/workflows/ci.yml"]))
@@ -255,30 +255,30 @@ def test_understating_the_changed_paths_cannot_hide_a_high_risk_change(keys, pol
                                   ".github/workflows/ci.yml", "agents/release_policy.json", "scripts/deploy-company-os.sh",
                                   "app/release_gateway.py", "app/stage_c_worker.py", "migrations/versions/x.py",
                                   "docker-compose.yml", "requirements.txt", "CLAUDE.md", "app/api_auth.py"], ids=itertools.count())
-def test_the_gateway_cannot_release_a_high_risk_path(keys, policy, path):
+def test_the_gateway_canno_8f251eb7ca(keys, policy, path):
     paths = [*LOW, path]
     m = manifest(changed_paths=paths)
     refused("founder", rg.gateway_approve, m, policy, now=NOW, diff=DIFF)
     refused("high-risk", release, keys, policy, m, host=facts(changed_paths=paths))   # even with a stolen gateway key
 
 
-def test_the_gateway_cannot_authorize_a_migration(keys, policy):
+def test_the_gateway_canno_8747776401(keys, policy):
     m = manifest(migration_to="abcdef012345")
     refused("founder", rg.gateway_approve, m, policy, now=NOW, diff=DIFF)
     refused("migration", release, keys, policy, m)
 
 
-def test_an_agent_key_or_the_wrong_role_key_is_refused(keys, policy):
+def test_an_agent_key_or_t_c4c804a66d(keys, policy):
     refused("not signed by the gateway", release, keys, policy, manifest(), "agent")
     refused("not signed by the founder", release, keys, policy, manifest(approver="founder"), "gateway")
 
 
-def test_a_signature_from_another_namespace_is_refused(keys, policy):
+def test_a_signature_from__bdf3ab8147(keys, policy):
     # A founder policy signature must never double as a release approval.
     refused("not signed", release, keys, policy, manifest(approver="founder"), "founder", namespace=rg.NS_POLICY)
 
 
-def test_turning_off_automatic_release_leaves_only_founder_releases(keys):
+def test_turning_off_autom_12068f157d(keys):
     raw, sig = signed_policy(keys, auto_release=False)
     policy = rg.load_policy(raw, sig, keys["founder"][1])
     refused("switched off", rg.gateway_approve, manifest(), policy, now=NOW, diff=DIFF)
@@ -295,7 +295,7 @@ def test_turning_off_automatic_release_leaves_only_founder_releases(keys):
     {"runner": "gateway", "sha": SHA, "payload_digest": "0" * 64, "passed": True},
     {"runner": "gateway", "sha": SHA, "payload_digest": DIGEST, "passed": False},
 ])
-def test_without_passing_trusted_checks_for_this_exact_payload_nothing_ships(keys, policy, checks):
+def test_without_passing_t_53bf2fef9e(keys, policy, checks):
     m = manifest()
     m["evidence"] = m["evidence"] | {"trusted_checks": checks}
     refused("trusted checks", rg.gateway_approve, m, policy, now=NOW, diff=DIFF)
@@ -329,7 +329,7 @@ def test_signed_indep_review_required(keys, policy, review, why):
     refused(why, release, keys, policy, m)
 
 
-def test_a_signed_review_cannot_be_moved_onto_a_tampered_signature(keys, policy):
+def test_a_signed_review_c_e13e6638d1(keys, policy):
     review = signed_review()
     review["attestation"] = review["attestation"] | {"verdict": "APPROVE", "issued_at": NOW.isoformat()}
     review["signature"] = signed_review(output={"verdict": "REJECT", "fingerprint": "x", "findings": []})["signature"]
@@ -338,13 +338,13 @@ def test_a_signed_review_cannot_be_moved_onto_a_tampered_signature(keys, policy)
     refused("not signed by the enrolled reviewer", release, keys, policy, m)
 
 
-def test_the_host_reviews_its_own_diff_not_the_gateways(keys, policy):
+def test_the_host_reviews__e3bb02aeb5(keys, policy):
     # The gateway (or a stolen gateway key) cannot pair a harmless reviewed diff with different shipped content.
     refused("another diff", release, keys, policy, manifest(), host=facts(diff=DIFF.replace("+new", "+evil")))
     refused("could not compute", release, keys, policy, manifest(), host=facts(diff=None))
 
 
-def test_even_a_founder_signed_release_needs_the_independent_review(keys, policy):
+def test_even_a_founder_si_871d078f2c(keys, policy):
     m = manifest(approver="founder")
     m["evidence"] = m["evidence"] | {"review": signed_review(key="founder")}
     refused("not signed by the enrolled reviewer", release, keys, policy, m, "founder")
@@ -360,11 +360,11 @@ def test_even_a_founder_signed_release_needs_the_independent_review(keys, policy
     ({"expires_at": "2026-10-17T14:00:00"}, "timezone"),
     ({"policy_version": 2}, "policy version"),
 ])
-def test_stale_future_or_other_policy_manifests_are_refused(keys, policy, over, why):
+def test_stale_future_or_o_907f4e7793(keys, policy, over, why):
     refused(why, release, keys, policy, manifest(**over))
 
 
-def test_only_a_founder_signed_policy_counts(keys):
+def test_only_a_founder_si_88cbe8caaa(keys):
     raw, sig = signed_policy(keys, signer="gateway")
     refused("founder key", rg.load_policy, raw, sig, keys["founder"][1])
     raw, sig = signed_policy(keys)
@@ -388,12 +388,12 @@ def test_only_a_founder_signed_policy_counts(keys):
     ({"reviewer_keys": {"codex": ""}}, "disjoint"),
 ], ids=["checks-off", "review-off", "extra-field", "auto-str", "no-hi-risk", "checks-str", "max-str",
         "max-zero", "no-gw-key", "no-reviewer", "coder-codex", "rev-founder", "rev-empty"])
-def test_even_a_founder_signed_policy_cannot_remove_the_floor(keys, over, why):
+def test_even_a_founder_si_24ec933991(keys, over, why):
     raw, sig = signed_policy(keys, **over)
     refused(why, rg.load_policy, raw, sig, keys["founder"][1])
 
 
-def test_the_gateway_key_cannot_be_the_founder_key(keys):
+def test_the_gateway_key_c_5b4341e1d5(keys):
     raw, sig = signed_policy(keys, gateway_key=keys["founder"][1])
     refused("must differ", rg.load_policy, raw, sig, keys["founder"][1])
 
@@ -405,7 +405,7 @@ def test_the_gateway_key_cannot_be_the_founder_key(keys):
     ({"issued_at": 5}, "ISO-8601"), ({"issued_at": "yesterday"}, "ISO-8601"), ({"evidence": ["x"]}, "object"),
 ], ids=["sha-upper", "mig-bad", "seq-zero", "approver", "version", "digest", "seq-bool", "polver-bool",
         "repo-list", "issued-int", "issued-str", "evid-list"])
-def test_malformed_manifests_are_refused_before_any_signature_work(keys, policy, over, why):
+def test_malformed_manifes_f73df9ef31(keys, policy, over, why):
     refused(why, release, keys, policy, manifest(**over))
 
 
@@ -422,13 +422,13 @@ def test_verify_never_raises_on_garbage(keys):
 
 # --------------------------------------------------------------------------- first release, lost ledger, crashes
 
-def test_without_a_bootstrapped_baseline_nothing_is_released_not_even_by_the_founder(keys, policy, tmp_path):
+def test_without_a_bootstr_5c4fb125cd(keys, policy, tmp_path):
     for state in ({}, {"last_sequence": 0}):
         refused("not bootstrapped", release, keys, policy, manifest(), state=state)
         refused("not bootstrapped", release, keys, policy, manifest(approver="founder"), "founder", state=state)
 
 
-def test_deleting_the_ledger_does_not_reopen_automatic_release(keys, tmp_path):
+def test_deleting_the_ledg_dec3c0bca6(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
     transact(keys, ledger, manifest())
@@ -438,13 +438,13 @@ def test_deleting_the_ledger_does_not_reopen_automatic_release(keys, tmp_path):
             "founder")
 
 
-def test_an_unreadable_ledger_refuses_everything(keys, tmp_path):
+def test_an_unreadable_led_0db1c6b930(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     ledger.write_text("{not json")
     refused("unreadable", transact, keys, ledger, manifest(approver="founder"), "founder")
 
 
-def test_a_crash_or_failure_during_apply_fails_closed(keys, tmp_path):
+def test_a_crash_or_failur_ad7a8c3467(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
 
@@ -458,7 +458,7 @@ def test_a_crash_or_failure_during_apply_fails_closed(keys, tmp_path):
     refused("reconcile", transact, keys, ledger, manifest(sequence=9, approver="founder"), "founder")
 
 
-def test_an_older_founder_signed_policy_cannot_be_replayed(keys, tmp_path):
+def test_an_older_founder__5d98200536(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
     transact(keys, ledger, manifest(policy_version=2), policy_over={"version": 2})
@@ -466,7 +466,7 @@ def test_an_older_founder_signed_policy_cannot_be_replayed(keys, tmp_path):
     refused("older than the newest", transact, keys, ledger, manifest(sequence=8, parent_sha=SHA))
 
 
-def test_the_transaction_holds_one_lock_for_verify_apply_and_record(keys, tmp_path):
+def test_the_transaction_h_a3c55ef9e0(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
     seen = []
@@ -489,7 +489,7 @@ def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def test_the_host_diff_lists_both_sides_of_a_rename_and_never_quotes_a_path(tmp_path, policy):
+def test_the_host_diff_lis_8a8007f449(tmp_path, policy):
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q")
@@ -513,7 +513,7 @@ def test_the_host_diff_lists_both_sides_of_a_rename_and_never_quotes_a_path(tmp_
 
 
 @pytest.mark.parametrize("who", ["founder", "gateway"])
-def test_a_reviewer_key_cannot_be_the_founder_or_gateway_key(keys, who):
+def test_a_reviewer_key_ca_1ddc9f718b(keys, who):
     raw, sig = signed_policy(keys, reviewer_keys={"codex": keys[who][1]})
     refused("must differ", rg.load_policy, raw, sig, keys["founder"][1])
 
@@ -533,7 +533,7 @@ def bootstrapped(tmp_path, sha=PARENT):
     lambda p: p.running.pop("reasoner"),                                       # a component not observable
     lambda p: p.running["api"].update(image="company-os-api:latest"),         # a tag is not identity
 ])
-def test_production_that_is_not_exactly_the_recorded_release_blocks_everything(keys, tmp_path, drift):
+def test_production_that_i_8712b84001(keys, tmp_path, drift):
     ledger, prod = bootstrapped(tmp_path), Production(PARENT)
     drift(prod)
     before = ledger.read_text()
@@ -542,13 +542,13 @@ def test_production_that_is_not_exactly_the_recorded_release_blocks_everything(k
     assert ledger.read_text() == before and [e["event"] for e in rg.read_history(ledger)] == ["bootstrap"]   # nothing written
 
 
-def test_a_ledger_without_recorded_image_identity_blocks(keys, tmp_path):
+def test_a_ledger_without__e42a22f544(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     ledger.write_text(json.dumps({k: v for k, v in STATE.items() if k != "images"}))
     refused("no trusted image identity", transact, keys, ledger, manifest())
 
 
-def test_production_must_run_exactly_the_release_after_apply_or_the_ledger_stays_pending(keys, tmp_path):
+def test_production_must_r_02d9d3ea41(keys, tmp_path):
     ledger, prod = bootstrapped(tmp_path), Production(PARENT)
 
     def half_deployed(m):
@@ -562,7 +562,7 @@ def test_production_must_run_exactly_the_release_after_apply_or_the_ledger_stays
     assert json.loads(ledger.read_text())["pending"] and [e["event"] for e in rg.read_history(ledger)] == ["bootstrap"]
 
 
-def test_an_applied_release_records_the_new_image_identity(keys, tmp_path):
+def test_an_applied_releas_0c56f2d065(keys, tmp_path):
     ledger, prod = bootstrapped(tmp_path), Production(PARENT)
     transact(keys, ledger, manifest(), prod=prod)
     state = json.loads(ledger.read_text())
@@ -594,7 +594,7 @@ def do_bootstrap(keys, ledger, raw_sig, prod=None, host=HOST):
                         policy_sig=psig, host_id=host, observe=(prod or Production(PARENT)).observe, now=NOW)
 
 
-def test_a_founder_signed_bootstrap_matching_production_establishes_the_baseline(keys, tmp_path):
+def test_a_founder_signed__19eedb6dee(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     state = do_bootstrap(keys, ledger, statement(keys))
     assert state["last_sha"] == PARENT and state["images"] == images(PARENT) and state["last_sequence"] == 0
@@ -626,17 +626,17 @@ def test_a_founder_signed_bootstrap_matching_production_establishes_the_baseline
     (lambda k: statement(k, nonce="1"), "nonce"),
     (lambda k: statement(k, extra=1), "shape"),
 ], ids=itertools.count())
-def test_an_invalid_bootstrap_is_refused_and_writes_nothing(keys, tmp_path, make, why):
+def test_an_invalid_bootst_e6481ed7ed(keys, tmp_path, make, why):
     ledger = tmp_path / "ledger.json"
     refused(why, do_bootstrap, keys, ledger, make(keys))
     assert not ledger.exists() and not rg.history_path(ledger).exists()
 
 
-def test_bootstrap_without_a_host_identity_is_refused(keys, tmp_path):
+def test_bootstrap_without_6a1c124395(keys, tmp_path):
     refused("machine-id", do_bootstrap, keys, tmp_path / "ledger.json", statement(keys), host="")
 
 
-def test_bootstrap_cannot_run_twice_or_reset_a_ledger(keys, tmp_path):
+def test_bootstrap_cannot__1998da5c28(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     st = statement(keys)
     do_bootstrap(keys, ledger, st)
@@ -670,7 +670,7 @@ def recovery(keys, ledger, prod, **over):
                                        now=NOW)
 
 
-def test_recovery_rebuilds_seen_and_the_sequence_floor_so_nothing_replays(keys, tmp_path):
+def test_recovery_rebuilds_ebd84e6eea(keys, tmp_path):
     ledger, m, prod = lose_ledger_after_one_release(keys, tmp_path)
     _, run = recovery(keys, ledger, prod)
     state = run()
@@ -693,7 +693,7 @@ def test_an_invalid_recovery_is_refused(keys, tmp_path, over, why):
     assert not ledger.exists()
 
 
-def test_recovery_needs_its_own_founder_authorization_and_is_single_use(keys, tmp_path):
+def test_recovery_needs_it_3df764a8bd(keys, tmp_path):
     ledger, _, prod = lose_ledger_after_one_release(keys, tmp_path)
     digest = __import__("hashlib").sha256(rg.history_path(ledger).read_bytes()).hexdigest()
     body = {"history_sha256": digest, "last_sha": SHA, "last_sequence": 1,
@@ -710,7 +710,7 @@ def test_recovery_needs_its_own_founder_authorization_and_is_single_use(keys, tm
     refused("different release history", rg.recover, ledger, raw, sig, **args)       # history moved on: no replay
 
 
-def test_bootstrap_or_recovery_cannot_run_on_unreadable_history(keys, tmp_path):
+def test_bootstrap_or_reco_cfd308aa34(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     rg.history_path(ledger).write_text("not json\n")
     refused("cannot reset", do_bootstrap, keys, ledger, statement(keys))
@@ -720,27 +720,27 @@ def test_bootstrap_or_recovery_cannot_run_on_unreadable_history(keys, tmp_path):
 
 # --------------------------------------------------------------------------- S1 mutation survivors (2026-10-17)
 
-def test_identity_needs_a_recorded_image_for_every_component():
+def test_identity_needs_a__4ecc696b8b():
     prod = Production(PARENT)
     partial = {c: v for c, v in images(PARENT).items() if c != "reasoner"}
     assert "no trusted image identity" in rg.identity_problem(prod.observe(), PARENT, partial, configs())
     assert "no trusted image identity" in rg.identity_problem(prod.observe(), PARENT, None, configs())
 
 
-def test_identity_refuses_a_tag_or_malformed_image_even_if_it_matches_the_record():
+def test_identity_refuses__c75b0aab78():
     observed = {c: {"image": "company-os-api:latest", "config": config(c), "git_sha": PARENT} for c in rg.COMPONENTS}
     recorded = {c: "company-os-api:latest" for c in rg.COMPONENTS}
     assert "identity unavailable" in rg.identity_problem(observed, PARENT, recorded, configs())
 
 
-def test_bootstrap_refuses_a_host_that_has_a_ledger_even_without_history(keys, tmp_path):
+def test_bootstrap_refuses_f7f92f24eb(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     ledger.write_text("{}")
     refused("cannot reset", do_bootstrap, keys, ledger, statement(keys))
     assert not rg.history_path(ledger).exists()
 
 
-def test_bootstrap_needs_a_full_release_sha_even_if_production_reports_the_same_string(keys, tmp_path):
+def test_bootstrap_needs_a_b951ee702c(keys, tmp_path):
     prod = Production(PARENT)
     for c in rg.COMPONENTS:
         prod.running[c]["git_sha"] = "main"
@@ -749,7 +749,7 @@ def test_bootstrap_needs_a_full_release_sha_even_if_production_reports_the_same_
     assert not ledger.exists()
 
 
-def test_bootstrap_needs_the_founder_signed_policy(keys, tmp_path):
+def test_bootstrap_needs_t_762c37c032(keys, tmp_path):
     praw, _ = signed_policy(keys)
     ledger = tmp_path / "ledger.json"
     with pytest.raises(rg.Refused, match="release policy is not signed"):
@@ -759,7 +759,7 @@ def test_bootstrap_needs_the_founder_signed_policy(keys, tmp_path):
     assert not ledger.exists() and not rg.history_path(ledger).exists()
 
 
-def test_a_bootstrap_statement_must_say_bootstrap_and_be_canonical(keys, tmp_path):
+def test_a_bootstrap_state_8953fc3833(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     body = json.loads(statement(keys)[0])
     for raw, why in ((rg.canonical(body | {"kind": "recovery"}), "wrong shape"),
@@ -768,17 +768,17 @@ def test_a_bootstrap_statement_must_say_bootstrap_and_be_canonical(keys, tmp_pat
     assert not ledger.exists() and not rg.history_path(ledger).exists()
 
 
-def test_a_statement_valid_for_longer_than_the_maximum_is_refused(keys, tmp_path):
+def test_a_statement_valid_e8b3c76cc3(keys, tmp_path):
     over = {"issued_at": (NOW - timedelta(days=2)).isoformat(), "expires_at": (NOW + timedelta(hours=1)).isoformat()}
     refused("too long-lived", do_bootstrap, keys, tmp_path / "ledger.json", statement(keys, **over))
 
 
-def test_a_statement_must_name_well_formed_image_ids(keys, tmp_path):
+def test_a_statement_must__99cc6255cf(keys, tmp_path):
     refused("image ID", do_bootstrap, keys, tmp_path / "ledger.json",
             statement(keys, images={c: f"company-os-{c}:latest" for c in rg.COMPONENTS}))
 
 
-def test_recovery_without_any_history_is_refused_cleanly(keys, tmp_path):
+def test_recovery_without__53a7e5190c(keys, tmp_path):
     praw, psig = signed_policy(keys)
     raw, sig = statement(keys, "recovery", history_sha256="0" * 64, last_sha=SHA, last_sequence=1,
                          images=images(SHA))
@@ -786,7 +786,7 @@ def test_recovery_without_any_history_is_refused_cleanly(keys, tmp_path):
             policy_bytes=praw, policy_sig=psig, host_id=HOST, observe=Production(SHA).observe, now=NOW)
 
 
-def test_recovery_keeps_every_applied_digest_and_the_policy_floor_from_history(keys, tmp_path):
+def test_recovery_keeps_ev_21e2d646de(keys, tmp_path):
     ledger, m, prod = lose_ledger_after_one_release(keys, tmp_path)
     path = rg.history_path(ledger)
     events = rg.read_history(ledger)
@@ -799,7 +799,7 @@ def test_recovery_keeps_every_applied_digest_and_the_policy_floor_from_history(k
     assert __import__("hashlib").sha256(rg.canonical(m)).hexdigest() in state["seen"]
 
 
-def test_recovery_needs_a_full_release_sha_even_if_production_reports_the_same_string(keys, tmp_path):
+def test_recovery_needs_a__5d8fef132b(keys, tmp_path):
     ledger, _, prod = lose_ledger_after_one_release(keys, tmp_path)
     for c in rg.COMPONENTS:
         prod.running[c]["git_sha"] = "main"
@@ -808,7 +808,7 @@ def test_recovery_needs_a_full_release_sha_even_if_production_reports_the_same_s
     assert not ledger.exists()
 
 
-def test_nothing_the_release_ships_is_low_risk_under_the_proposed_policy():
+def test_nothing_the_relea_faa8611f51():
     # The gateway may sign only what never reaches a running image or the host: every shipped path (DEPLOY_PATHS,
     # the deploy script's PATHS) must classify HIGH, so widening low_risk_paths into them fails here first.
     policy = json.loads((Path(__file__).parents[1] / "agents/release_policy.json").read_text())
@@ -828,7 +828,7 @@ REJECTED = {"verdict": "REJECT", "fingerprint": rg.review_packet("seerxo/os", PA
             "findings": ["drops a column without a backup"]}
 
 
-def test_the_reviewer_is_told_to_judge_the_diff_not_its_category_or_its_approval():
+def test_the_reviewer_is_t_68b730185e():
     prompt = rg.RELEASE_REVIEW_PROMPT.lower()
     assert "reject auth, billing" not in prompt                         # no category veto: HIGH can be approved
     assert "migration" in prompt and "rollback" in prompt               # ...but named for extra care
@@ -838,13 +838,13 @@ def test_the_reviewer_is_told_to_judge_the_diff_not_its_category_or_its_approval
     assert rg.PACKET_FIELDS == {"kind", "repository", "base", "sha", "nonce", "fingerprint", "diff", "trusted_checks"}
 
 
-def test_high_risk_with_founder_signature_and_reviewer_approve_is_accepted(keys, policy):
+def test_high_risk_with_fo_b95a50f7d5(keys, policy):
     m = manifest(changed_paths=HIGH, migration_to="abcdef012345", approver="founder")
     assert rg.classify(HIGH, policy) == "high"                          # deterministic, by policy, never the model
     assert release(keys, policy, m, "founder", host=facts(changed_paths=HIGH))["sha"] == SHA
 
 
-def test_high_risk_without_the_founder_signature_is_refused(keys, policy):
+def test_high_risk_without_93d5bd71f9(keys, policy):
     refused("founder signature required", release, keys, policy, manifest(changed_paths=HIGH),
             host=facts(changed_paths=HIGH))
     refused("not signed by the founder", release, keys, policy, manifest(changed_paths=HIGH, approver="founder"),
@@ -859,13 +859,13 @@ def test_high_risk_without_the_founder_signature_is_refused(keys, policy):
     (lambda: signed_review(att_over={"prompt_sha256": "0" * 64}), "other instructions"),
     (lambda: None, "independent review missing"),
 ], ids=["rejected", "agent-key", "founder-key", "other-diff", "other-prompt", "no-review"])
-def test_high_risk_founder_signed_but_without_a_valid_approving_review_is_refused(keys, policy, review, why):
+def test_high_risk_founder_5b78430fd3(keys, policy, review, why):
     m = manifest(changed_paths=HIGH, migration_to="abcdef012345", approver="founder")
     m["evidence"] = m["evidence"] | {"review": review()}
     refused(why, release, keys, policy, m, "founder", host=facts(changed_paths=HIGH))
 
 
-def test_a_rollback_to_an_older_commit_is_refused_even_founder_signed(keys, policy):
+def test_a_rollback_to_an__39772fe04b(keys, policy):
     target = OTHER                                                      # not a descendant of the applied release
     # Rolling back is a new reviewed commit that descends from the applied release (a revert). Pointing production
     # at an older tree directly, trusted history or not, never verifies: no emergency bypass.
@@ -877,12 +877,12 @@ def test_a_rollback_to_an_older_commit_is_refused_even_founder_signed(keys, poli
 # --------------------------------------------------------------------------- P2-4: configuration is identity
 
 @pytest.mark.parametrize("recorded", [None, {"api": "0" * 64}, {c: "not-a-digest" for c in rg.COMPONENTS}])
-def test_identity_needs_a_recorded_configuration_for_every_component(recorded):
+def test_identity_needs_a__013d79c9b7(recorded):
     assert "no trusted container configuration" in rg.identity_problem(Production(PARENT).observe(), PARENT,
                                                                        images(PARENT), recorded)
 
 
-def test_the_same_image_with_another_configuration_is_blocked(keys, tmp_path):
+def test_the_same_image_wi_b633ca859d(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
     prod = Production(PARENT)
@@ -891,7 +891,7 @@ def test_the_same_image_with_another_configuration_is_blocked(keys, tmp_path):
     assert "pending" not in json.loads(ledger.read_text())
 
 
-def test_the_configuration_after_apply_is_recorded_from_observation(keys, tmp_path):
+def test_the_configuration_46f9239c64(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
     transact(keys, ledger, manifest())
@@ -899,7 +899,7 @@ def test_the_configuration_after_apply_is_recorded_from_observation(keys, tmp_pa
     assert state["configs"] == configs() and rg.read_history(ledger)[-1]["configs"] == configs()
 
 
-def test_bootstrap_records_the_observed_configuration(keys, tmp_path):
+def test_bootstrap_records_f0a78af4af(keys, tmp_path):
     state = do_bootstrap(keys, tmp_path / "ledger.json", statement(keys))
     assert state["configs"] == configs()
 
@@ -911,13 +911,13 @@ def test_bootstrap_records_the_observed_configuration(keys, tmp_path):
     ({c: "not-hex" for c in rg.COMPONENTS}, "configuration digest"),
     ({**configs(), "worker": "f" * 64}, "does not match the bootstrap"),       # production runs another config
 ], ids=["api-only", "not-hex", "worker-diff"])
-def test_the_bootstrap_statement_must_name_the_running_configuration(keys, tmp_path, bad, why):
+def test_the_bootstrap_sta_73468621e5(keys, tmp_path, bad, why):
     ledger = tmp_path / "ledger.json"
     refused(why, do_bootstrap, keys, ledger, statement(keys, configs=bad))
     assert not ledger.exists()
 
 
-def test_the_recovery_statement_must_name_the_running_configuration(keys, tmp_path):
+def test_the_recovery_stat_228c811c35(keys, tmp_path):
     ledger, _, prod = lose_ledger_after_one_release(keys, tmp_path)
     _, run = recovery(keys, ledger, prod, configs={**configs(), "api": "e" * 64})
     refused("does not match the recovery", run)
@@ -926,7 +926,7 @@ def test_the_recovery_statement_must_name_the_running_configuration(keys, tmp_pa
 
 # --------------------------------------------------------------------------- V3-11: history file handling
 
-def test_history_is_never_written_through_a_link(keys, tmp_path):
+def test_history_is_never__7217bd629f(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     victim = tmp_path / "victim"
     rg.history_path(ledger).symlink_to(victim)                     # dangling: exists() is False
@@ -935,7 +935,7 @@ def test_history_is_never_written_through_a_link(keys, tmp_path):
     assert not victim.exists() and not ledger.exists()
 
 
-def test_history_takes_the_shared_mode_and_the_directory_group(tmp_path):
+def test_history_takes_the_797c6dfefb(tmp_path):
     other = next((g for g in os.getgroups() if g != os.stat(tmp_path).st_gid), None)
     ledger = tmp_path / "ledger.json"
     path = rg.history_path(ledger)
@@ -981,7 +981,7 @@ def do_reconcile(keys, ledger, raw_sig, prod):
 
 
 @pytest.mark.parametrize("outcome", ["failed", "abandoned"])
-def test_reconcile_a_failed_release_keeps_the_old_release_and_burns_the_manifest(keys, tmp_path, outcome):
+def test_reconcile_a_faile_626865033c(keys, tmp_path, outcome):
     ledger, m, digest, prod = pending_after_failed_apply(keys, tmp_path)
     state = do_reconcile(keys, ledger, reconcile_statement(keys, digest, outcome=outcome), prod)
     assert "pending" not in state and state["last_sha"] == PARENT and state["last_sequence"] == 1
@@ -990,7 +990,7 @@ def test_reconcile_a_failed_release_keeps_the_old_release_and_burns_the_manifest
     refused("replay|sequence", transact, keys, ledger, m, prod=prod)            # the same manifest never applies
 
 
-def test_reconcile_an_applied_release_records_what_runs(keys, tmp_path):
+def test_reconcile_an_appl_cc91b95a8a(keys, tmp_path):
     ledger, m, digest, prod = pending_after_failed_apply(keys, tmp_path)
     prod.deploy(SHA, bound(PARENT))                                       # it did switch, the record failed
     state = do_reconcile(keys, ledger, reconcile_statement(keys, digest, outcome="applied", release_sha=SHA,
@@ -1012,14 +1012,14 @@ def test_reconcile_an_applied_release_records_what_runs(keys, tmp_path):
     (lambda k, d: reconcile_statement(k, d, expires_at=(NOW - timedelta(seconds=1)).isoformat()), "expired"),
 ], ids=["ns-recovery", "ns-bootstrap", "other-digest", "bad-outcome", "applied-parent", "applied-sha",
         "sha-unrecorded", "config-diff", "other-host", "expired"])
-def test_an_invalid_reconcile_is_refused_and_changes_nothing(keys, tmp_path, make, why):
+def test_an_invalid_reconc_29c220c78a(keys, tmp_path, make, why):
     ledger, _, digest, prod = pending_after_failed_apply(keys, tmp_path)
     before = ledger.read_text()
     refused(why, do_reconcile, keys, ledger, make(keys, digest), prod)
     assert ledger.read_text() == before
 
 
-def test_reconcile_is_single_use_and_needs_a_pending_release(keys, tmp_path):
+def test_reconcile_is_sing_56f825d333(keys, tmp_path):
     ledger, _, digest, prod = pending_after_failed_apply(keys, tmp_path)
     st = reconcile_statement(keys, digest)
     do_reconcile(keys, ledger, st, prod)
@@ -1027,7 +1027,7 @@ def test_reconcile_is_single_use_and_needs_a_pending_release(keys, tmp_path):
 
 
 @pytest.mark.parametrize("current_policy_version", [2, 3])
-def test_applied_reconcile_keeps_the_verified_pending_policy_floor(keys, tmp_path, current_policy_version):
+def test_applied_reconcile_a1a6799c2f(keys, tmp_path, current_policy_version):
     ledger = tmp_path / "ledger.json"
     seed(ledger, {**STATE, "min_policy_version": 1})
     prod = Production(PARENT)
@@ -1052,7 +1052,7 @@ def test_applied_reconcile_keeps_the_verified_pending_policy_floor(keys, tmp_pat
 
 
 @pytest.mark.parametrize("missing", [None, True, 0])
-def test_applied_reconcile_refuses_an_unknown_pending_policy_floor(keys, tmp_path, missing):
+def test_applied_reconcile_c923f6484f(keys, tmp_path, missing):
     ledger, _, digest, prod = pending_after_failed_apply(keys, tmp_path)
     state = json.loads(ledger.read_text())
     state["pending_policy_version"] = missing
@@ -1070,7 +1070,7 @@ def _lock(ledger):
     return ledger.with_name(ledger.name + ".lock")
 
 
-def test_the_lock_is_created_root_only_and_corrected_if_wider(tmp_path):
+def test_the_lock_is_creat_1cc797f740(tmp_path):
     ledger = tmp_path / "ledger.json"
     with rg._locked(ledger):
         assert _lock(ledger).stat().st_mode & 0o777 == 0o600            # never 0644
@@ -1079,7 +1079,7 @@ def test_the_lock_is_created_root_only_and_corrected_if_wider(tmp_path):
         assert _lock(ledger).stat().st_mode & 0o777 == 0o600
 
 
-def test_a_symlinked_or_hard_linked_lock_is_refused_and_its_target_untouched(tmp_path):
+def test_a_symlinked_or_ha_c400df31d9(tmp_path):
     ledger = tmp_path / "ledger.json"
     victim = tmp_path / "victim"
     victim.write_text("x")
@@ -1096,7 +1096,7 @@ def test_a_symlinked_or_hard_linked_lock_is_refused_and_its_target_untouched(tmp
     assert victim.stat().st_mode & 0o777 == 0o644 and victim.read_text() == "x"
 
 
-def test_a_lock_owned_by_someone_else_or_in_a_writable_directory_is_refused(tmp_path, monkeypatch):
+def test_a_lock_owned_by_s_c26aa90a66(tmp_path, monkeypatch):
     ledger = tmp_path / "ledger.json"
     with rg._locked(ledger):
         pass
@@ -1114,7 +1114,7 @@ def test_a_lock_owned_by_someone_else_or_in_a_writable_directory_is_refused(tmp_
         tmp_path.chmod(0o700)
 
 
-def test_a_held_lock_is_a_bounded_clean_refusal_with_nothing_written(keys, tmp_path, monkeypatch):
+def test_a_held_lock_is_a__4cf659da2a(keys, tmp_path, monkeypatch):
     import fcntl
     import time
     ledger = tmp_path / "ledger.json"
@@ -1153,7 +1153,7 @@ def rollback(keys, policy, history, signer="founder", images=None, host=None, **
                              history=history)
 
 
-def test_a_declared_rollback_is_disabled_even_with_full_evidence(keys, policy):
+def test_a_declared_rollba_503393ddd5(keys, policy):
     # The target's own applied record names the four bound IDs, its image-input digest and its payload, and it is
     # founder-signed and reviewed: still refused, because configuration identity can never match (next test).
     events = [applied_event(), applied_event(PARENT, payload_digest="e" * 64)]
@@ -1161,7 +1161,7 @@ def test_a_declared_rollback_is_disabled_even_with_full_evidence(keys, policy):
     refused("declared rollback is disabled", rollback, keys, policy, None)
 
 
-def test_configuration_identity_differs_for_every_release(keys, policy):
+def test_configuration_ide_c17698403d(keys, policy):
     # Why: the environment digest includes COMPANY_OS_GIT_SHA, which the driver sets per release, so the same
     # container configuration from two releases never has the same identity.
     from app.release_identity import security_config
@@ -1169,7 +1169,7 @@ def test_configuration_identity_differs_for_every_release(keys, policy):
     assert security_config(info("aaaaaaa")) != security_config(info("bbbbbbb"))
 
 
-def test_a_rollback_needs_the_founder_and_the_reviewer(keys, policy):
+def test_a_rollback_needs__3646d857ff(keys, policy):
     refused("rollback needs the founder", rollback, keys, policy, lambda: [applied_event()], signer="gateway")
     refused("rollback needs the founder", rg.gateway_approve, manifest(rollback_to=OTHER), policy, now=NOW,
             diff=DIFF)
@@ -1178,11 +1178,11 @@ def test_a_rollback_needs_the_founder_and_the_reviewer(keys, policy):
     refused("does not approve", rollback, keys, policy, lambda: [applied_event()], evidence=evidence)
 
 
-def test_a_malformed_rollback_target_is_refused(keys, policy):
+def test_a_malformed_rollb_bcd68343c3(keys, policy):
     refused("rollback_to", rollback, keys, policy, lambda: [applied_event()], rollback_to="main")
 
 
-def test_an_applied_release_records_its_bound_images_for_later_rollbacks(keys, tmp_path):
+def test_an_applied_releas_7817169d23(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
     transact(keys, ledger, manifest())
@@ -1248,7 +1248,7 @@ def new_chain_manifest(keys, sha=OTHER, approver="founder"):
     return m
 
 
-def test_a_rebase_moves_the_chain_without_deploying_and_only_the_founder_continues_it(keys, tmp_path):
+def test_a_rebase_moves_th_0c83ee4766(keys, tmp_path):
     ledger, prod = applied_once(keys, tmp_path)
     before, snapshot = json.loads(ledger.read_text()), prod.observe()
     state = do_rebase(keys, ledger, prod, rebase_statement(keys, ledger))
@@ -1295,7 +1295,7 @@ def test_a_rebase_moves_the_chain_without_deploying_and_only_the_founder_continu
     (lambda k, l: rebase_statement(k, l, expires_at=(NOW - timedelta(seconds=1)).isoformat()), "expired"),
     (lambda k, l: rebase_statement(k, l, host_id="ffff" * 8), "another host"),
 ], ids=itertools.count())
-def test_an_invalid_rebase_is_refused_and_writes_nothing(keys, tmp_path, make, why):
+def test_an_invalid_rebase_92e3092479(keys, tmp_path, make, why):
     ledger, prod = applied_once(keys, tmp_path)
     before, history = ledger.read_text(), rg.history_path(ledger).read_text()
     refused(why, do_rebase, keys, ledger, prod, make(keys, ledger))
@@ -1310,13 +1310,13 @@ def test_an_invalid_rebase_is_refused_and_writes_nothing(keys, tmp_path, make, w
     ({"old_payload_digest": None}, "old clone's payload"),
     ({"old_repository": "evil/os"}, "another old repository"),
 ], ids=["off-main", "old-missing", "payload-diff", "payload-none", "old-repo"])
-def test_the_host_git_evidence_must_bind_the_running_release_and_the_new_chain(keys, tmp_path, facts_over, why):
+def test_the_host_git_evid_ebb654d469(keys, tmp_path, facts_over, why):
     ledger, prod = applied_once(keys, tmp_path)
     refused(why, do_rebase, keys, ledger, prod, rebase_statement(keys, ledger), facts_over=facts_over)
     assert "chain_base" not in json.loads(ledger.read_text())
 
 
-def test_a_running_release_recorded_under_the_previous_path_list_can_still_rebase(keys, tmp_path):
+def test_a_running_release_d538971245(keys, tmp_path):
     """A release applied by tooling before desk/ and .dockerignore shipped has its payload recorded under the old
     list; once the new tooling is installed the host recomputes it under both lists and one must match exactly."""
     ledger, prod = applied_once(keys, tmp_path)
@@ -1325,20 +1325,20 @@ def test_a_running_release_recorded_under_the_previous_path_list_can_still_rebas
     assert state["chain_base"] == BASE and rg.read_history(ledger)[-1]["old_payload_digest"] == DIGEST
 
 
-def test_neither_path_list_reproducing_the_recorded_payload_refuses_the_rebase(keys, tmp_path):
+def test_neither_path_list_344029a95b(keys, tmp_path):
     ledger, prod = applied_once(keys, tmp_path)
     refused("old clone's payload", do_rebase, keys, ledger, prod, rebase_statement(keys, ledger),
             facts_over={"old_payload_digest": DIGEST, "old_payload_digests": ["1" * 64, "2" * 64]})
     assert "chain_base" not in json.loads(ledger.read_text())
 
 
-def test_the_previous_path_list_is_the_one_releases_were_recorded_under():
+def test_the_previous_path_a06e8f56b6():
     assert rg.PREVIOUS_DEPLOY_PATHS == ("app", "migrations", "scripts", "agents", "skills", "tests", "alembic.ini",
                                         "requirements.txt", "Dockerfile", "docker-compose.yml",
                                         "docs/PERMANENT_FACTS.md")
 
 
-def test_a_rebase_needs_a_newer_policy_a_settled_ledger_and_matching_production(keys, tmp_path):
+def test_a_rebase_needs_a__f209cda86d(keys, tmp_path):
     ledger, prod = applied_once(keys, tmp_path)
     same = rebase_policy(keys, version=1)
     refused("older than the newest", do_rebase, keys, ledger, prod, rebase_statement(keys, ledger, policy=same),
@@ -1353,14 +1353,14 @@ def test_a_rebase_needs_a_newer_policy_a_settled_ledger_and_matching_production(
     refused("pending", do_rebase, keys, ledger, prod, rebase_statement(keys, ledger))
 
 
-def test_a_rebase_needs_a_recorded_payload_for_the_running_release(keys, tmp_path):
+def test_a_rebase_needs_a__6748488d2c(keys, tmp_path):
     ledger = tmp_path / "ledger.json"
     do_bootstrap(keys, ledger, statement(keys))                              # a bootstrap records no payload digest
     st = rebase_statement(keys, ledger, old_last_sha=PARENT, old_last_sequence=0, images=images(PARENT))
     refused("payload the host recorded", do_rebase, keys, ledger, Production(PARENT), st)
 
 
-def test_a_rebase_statement_is_single_use_and_a_rebase_back_needs_a_still_newer_policy(keys, tmp_path):
+def test_a_rebase_statemen_1ac6e119da(keys, tmp_path):
     ledger, prod = applied_once(keys, tmp_path)
     st = rebase_statement(keys, ledger)
     do_rebase(keys, ledger, prod, st)
@@ -1374,7 +1374,7 @@ def test_a_rebase_statement_is_single_use_and_a_rebase_back_needs_a_still_newer_
     assert len(list(ledger.parent.glob("ledger.json.pre-rebase-1-*"))) == 2              # one copy per rebase
 
 
-def test_a_failed_first_release_after_a_rebase_keeps_the_new_chain(keys, tmp_path):
+def test_a_failed_first_re_8de4bb3ec8(keys, tmp_path):
     ledger, prod = applied_once(keys, tmp_path)
     do_rebase(keys, ledger, prod, rebase_statement(keys, ledger))
     state = json.loads(ledger.read_text())
@@ -1390,7 +1390,7 @@ def test_a_failed_first_release_after_a_rebase_keeps_the_new_chain(keys, tmp_pat
     assert new["chain_base"] == BASE and new["last_sha"] == SHA and new["last_sequence"] == 2
 
 
-def test_recovering_a_lost_ledger_right_after_a_rebase_keeps_the_new_chain(keys, tmp_path):
+def test_recovering_a_lost_109f3d425b(keys, tmp_path):
     ledger, prod = applied_once(keys, tmp_path)
     do_rebase(keys, ledger, prod, rebase_statement(keys, ledger))
     ledger.unlink()
@@ -1403,13 +1403,13 @@ def test_recovering_a_lost_ledger_right_after_a_rebase_keeps_the_new_chain(keys,
     assert state["chain_base"] == BASE and state["last_sha"] == SHA and state["min_policy_version"] == 2
 
 
-def test_recovery_after_a_release_on_the_new_chain_has_no_chain_base(keys, tmp_path):
+def test_recovery_after_a__cd62c47ef3(keys, tmp_path):
     ledger, m, prod = lose_ledger_after_one_release(keys, tmp_path)
     _, run = recovery(keys, ledger, prod)
     assert "chain_base" not in run()
 
 
-def test_the_diff_scope_includes_payload_and_recipe_across_histories():
+def test_the_diff_scope_in_dbbc9c1f69():
     assert rg.diff_scope({"last_sha": SHA}) == ()
     scope = rg.diff_scope({"last_sha": SHA, "chain_base": BASE})
     assert scope == ("--", *rg.DEPLOY_PATHS, "requirements.in")
@@ -1417,7 +1417,7 @@ def test_the_diff_scope_includes_payload_and_recipe_across_histories():
     assert "requirements.in" not in rg.DEPLOY_PATHS
 
 
-def test_a_ledger_behind_its_own_history_cannot_be_rebased(keys, tmp_path):
+def test_a_ledger_behind_i_b6ffa93447(keys, tmp_path):
     ledger, prod = applied_once(keys, tmp_path)
     state = json.loads(ledger.read_text())
     history = rg.history_path(ledger)
@@ -1427,7 +1427,7 @@ def test_a_ledger_behind_its_own_history_cannot_be_rebased(keys, tmp_path):
     refused("behind its own history", do_rebase, keys, ledger, prod, rebase_statement(keys, ledger))
 
 
-def test_a_release_recorded_by_an_applied_reconcile_can_still_be_rebased(keys, tmp_path):
+def test_a_release_recorde_225931e719(keys, tmp_path):
     """The deploy succeeded but the record failed: the founder reconciles it as applied. Its verified payload digest
     travels through `pending` into the reconcile event, so a later rebase can bind what runs."""
     ledger, prod = applied_once(keys, tmp_path)
@@ -1464,7 +1464,7 @@ def test_a_release_recorded_by_an_applied_reconcile_can_still_be_rebased(keys, t
     (lambda events: events[:-1], "differs from its history"),                       # history restored one step back
     (lambda events: [], "history is missing"),                                      # history lost, ledger intact
 ], ids=["one-behind", "lost"])
-def test_a_history_behind_its_ledger_blocks_every_release(keys, tmp_path, tamper, why):
+def test_a_history_behind__3712efa608(keys, tmp_path, tamper, why):
     ledger, prod = applied_once(keys, tmp_path)
     events = rg.read_history(ledger)
     rg.history_path(ledger).write_bytes(b"".join(rg.canonical(e) + b"\n" for e in tamper(events)))
@@ -1473,7 +1473,7 @@ def test_a_history_behind_its_ledger_blocks_every_release(keys, tmp_path, tamper
     refused(why, do_rebase, keys, ledger, prod, rebase_statement(keys, ledger))
 
 
-def test_a_history_restored_to_before_a_same_floor_recovery_blocks_releases(keys, tmp_path):
+def test_a_history_restore_2be99ee73b(keys, tmp_path):
     """A recovery keeps the sequence, policy floor and running SHA but appends its digest. Restoring the history to
     the copy from before it must be noticed (else a later recovery from that history could replay the statement)."""
     ledger, m, prod = lose_ledger_after_one_release(keys, tmp_path)
@@ -1485,7 +1485,7 @@ def test_a_history_restored_to_before_a_same_floor_recovery_blocks_releases(keys
             host=facts(sha=OTHER))
 
 
-def test_a_reconcile_statement_already_in_history_is_refused_even_if_the_ledger_write_was_lost(keys, tmp_path):
+def test_a_reconcile_state_2c895a7b6e(keys, tmp_path):
     ledger, prod = applied_once(keys, tmp_path)
     state = json.loads(ledger.read_text())
     pending = state | {"pending": "ab" * 32, "pending_sha": OTHER, "pending_sequence": 2, "pending_policy_version": 1}
@@ -1503,7 +1503,7 @@ def test_a_reconcile_statement_already_in_history_is_refused_even_if_the_ledger_
     refused("already in the release history", rg.reconcile, ledger, raw, sig, **args)
 
 
-def test_sequence_floor_includes_non_move_history_events(tmp_path):
+def test_sequence_floor_in_59dd987900(tmp_path):
     ledger = tmp_path / "ledger.json"
     seed(ledger, STATE)
 

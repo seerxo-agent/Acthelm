@@ -173,7 +173,7 @@ def validate_v2(entry, cms):
                     raise ValueError("invalid global finding location")
             elif (
                 type(location) is not int or location < 0
-                or type(line) is not int or line < 1
+                or type(line) is not int or line < 0
             ):
                 raise ValueError("invalid finding location")
 
