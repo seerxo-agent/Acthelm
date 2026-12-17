@@ -183,6 +183,7 @@ def test_activation_order():
     ACTIVATE["replace_signer"](
         *ARGS,
         preflight=preflight,
+        capture=lambda *identity: calls.append(("capture",)),
         run=docker,
         monotonic=lambda: elapsed[0],
         wall_clock=lambda: 1000000 + elapsed[0],
@@ -196,12 +197,13 @@ def test_activation_order():
         "verified", "network", "container",
         "update", "stop", "container",
         "container", "rename",
-        "create", "container", "container", "start",
+        "create", "container", "container",
+        "capture", "container", "start",
     ]
 
     assert calls.count(
         ("container", "inspect", old_id)
-    ) == 3
+    ) == 4
 
 
 
@@ -323,6 +325,8 @@ def test_previous_signer_must_be_safely_stopped(fault):
     "wall_progress",
     "after_wait",
     "before_start",
+    "boundary_failure",
+    "after_capture",
 ])
 def test_activation_fence_failure_never_starts_candidate(fault):
     calls = []
@@ -362,6 +366,7 @@ def test_activation_fence_failure_never_starts_candidate(fault):
                     (fault == "initial_stop" and inspections[0] == 1)
                     or (fault == "after_wait" and inspections[0] == 2)
                     or (fault == "before_start" and inspections[0] == 3)
+                    or (fault == "after_capture" and inspections[0] == 4)
                 )
 
                 return json.dumps([{
@@ -382,7 +387,14 @@ def test_activation_fence_failure_never_starts_candidate(fault):
 
         return ""
 
+    def capture(*identity):
+        calls.append(("capture",))
+        if fault == "boundary_failure":
+            raise ValueError("audit boundary persistence failed")
+
     expected = {
+        "boundary_failure": "audit boundary persistence failed",
+        "after_capture": "previous signer is not safely stopped",
         "initial_stop": "previous signer is not safely stopped",
         "clock_rollback": "clock rollback",
         "wall_progress": "insufficient wall-clock progress",
@@ -398,11 +410,16 @@ def test_activation_fence_failure_never_starts_candidate(fault):
             monotonic=lambda: elapsed[0],
             wall_clock=wall_clock,
             sleep=sleep,
+            capture=capture,
         )
 
     assert not any(call[0] == "start" for call in calls)
     assert not any(call[0] == "rm" for call in calls)
 
-    if fault != "before_start":
+    if fault not in (
+        "before_start",
+        "boundary_failure",
+        "after_capture",
+    ):
         assert not any(call[0] == "create" for call in calls)
         assert not any(call[0] == "rename" for call in calls)

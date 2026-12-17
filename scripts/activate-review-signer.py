@@ -7,9 +7,16 @@ import json
 import os
 import runpy
 import stat
+import sys
 import subprocess
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audit_boundary
+
+AUDIT_LOG = Path("/var/lib/review-signer/findings.jsonl")
+AUDIT_BOUNDARY = Path("/var/lib/release-host/audit-v1-prefix.json")
 
 LOCK = Path("/var/lib/release-host/install.lock")
 NAME = "company-review-signer"
@@ -194,12 +201,22 @@ def wait_legacy_fence(
         sleep(min(1.0, LEGACY_FENCE_SECONDS - elapsed))
 
 
+def capture_legacy_boundary(sha, image, previous_container):
+    audit_boundary.capture_boundary(
+        AUDIT_LOG,
+        AUDIT_BOUNDARY,
+        identity=(sha, image, previous_container),
+    )
+    print("HISTORICAL AUDIT BOUNDARY: CAPTURED", flush=True)
+
+
 def replace_signer(
     sha, image, evidence, statement, signature,
     *, preflight, run=docker,
     monotonic=time.monotonic,
     wall_clock=time.time,
-    sleep=time.sleep
+    sleep=time.sleep,
+    capture=capture_legacy_boundary,
 ):
     # No activation command is allowed before verification.
     preflight(sha, image, evidence, statement, signature)
@@ -247,6 +264,9 @@ def replace_signer(
     )[0]
 
     verify_created(info, image)
+    verify_stopped(run, old["Id"])
+
+    capture(sha, image, old["Id"])
     verify_stopped(run, old["Id"])
 
     run("start", created)

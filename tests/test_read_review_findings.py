@@ -156,3 +156,199 @@ def test_decryption_failure_is_reported(
     result = capsys.readouterr()
     assert "record 1:" in result.err
     assert json.loads(result.out)["answer"] is None
+
+
+def legacy_record(verdict="REJECT"):
+    return {
+        "at": "2026-12-17T10:00:00+00:00",
+        "reviewer": "codex",
+        "verdict": verdict,
+        "base": "a" * 40,
+        "sha": "b" * 40,
+        "nonce": "c" * 32,
+        "fingerprint": "d" * 64,
+        "packet_sha256": "e" * 64,
+        "findings": ["historical finding"] if verdict == "REJECT" else [],
+        "model": "codex",
+    }
+
+
+def encode_record(entry):
+    return (json.dumps(entry, sort_keys=True) + "\n").encode()
+
+
+@pytest.mark.parametrize("verdict", ["APPROVE", "REJECT"])
+def test_authenticated_legacy_history(
+    reader, tmp_path, capsys, verdict
+):
+    import audit_boundary
+
+    data = encode_record(legacy_record(verdict))
+    log = tmp_path / "findings.jsonl"
+    log.write_bytes(data)
+
+    boundary = audit_boundary.describe_prefix(data)
+
+    assert reader(
+        str(log), "unused", trusted_boundary=boundary
+    ) == 0
+
+    result = capsys.readouterr()
+    entry = json.loads(result.out)
+
+    assert result.err == ""
+    assert entry["verdict"] == verdict
+    assert entry["answer"] is None
+    assert entry["audit_format"] == "V1_LEGACY_REDACTED"
+    assert log.read_bytes() == data
+
+
+def test_legacy_without_boundary_refused(
+    reader, tmp_path, capsys
+):
+    log = tmp_path / "findings.jsonl"
+    log.write_bytes(encode_record(legacy_record()))
+
+    assert reader(str(log), "unused") == 1
+    assert "missing sealed-answer field" in capsys.readouterr().err
+
+
+def test_mixed_v1_v2_history(reader, tmp_path, capsys):
+    import audit_boundary
+
+    prefix = encode_record(legacy_record())
+
+    suffix = encode_record(record(
+        verdict="APPROVE",
+        findings=[],
+        finding_count=0,
+    ))
+
+    log = tmp_path / "findings.jsonl"
+    log.write_bytes(prefix + suffix)
+
+    assert reader(
+        str(log),
+        "unused",
+        trusted_boundary=audit_boundary.describe_prefix(prefix),
+    ) == 0
+
+    result = capsys.readouterr()
+
+    assert result.err == ""
+    assert "V1_LEGACY_REDACTED" in result.out
+    assert '"verdict": "APPROVE"' in result.out
+
+
+def test_legacy_after_boundary_refused(
+    reader, tmp_path, capsys
+):
+    import audit_boundary
+
+    prefix = encode_record(legacy_record())
+
+    log = tmp_path / "findings.jsonl"
+    log.write_bytes(prefix + prefix)
+
+    assert reader(
+        str(log),
+        "unused",
+        trusted_boundary=audit_boundary.describe_prefix(prefix),
+    ) == 1
+
+    assert "record 2: missing sealed-answer field" in (
+        capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize("fault", [
+    "modified",
+    "truncated",
+    "wrong_count",
+    "wrong_digest",
+    "split_record",
+])
+def test_invalid_historical_boundary_refused(
+    reader, tmp_path, capsys, fault
+):
+    import audit_boundary
+
+    prefix = encode_record(legacy_record())
+    boundary = audit_boundary.describe_prefix(prefix)
+    data = prefix
+
+    if fault == "modified":
+        data = prefix.replace(b"historical", b"untrusted!")
+    elif fault == "truncated":
+        data = prefix[:-1]
+    elif fault == "wrong_count":
+        boundary["record_count"] += 1
+    elif fault == "wrong_digest":
+        boundary["prefix_sha256"] = "0" * 64
+    elif fault == "split_record":
+        boundary["prefix_bytes"] -= 1
+
+    log = tmp_path / "findings.jsonl"
+    log.write_bytes(data)
+
+    assert reader(
+        str(log), "unused", trusted_boundary=boundary
+    ) == 1
+
+    result = capsys.readouterr()
+
+    assert "audit boundary refused" in result.err
+    assert result.out == ""
+
+
+def test_missing_v2_cms_after_valid_boundary(
+    reader, tmp_path, capsys
+):
+    import audit_boundary
+
+    prefix = encode_record(legacy_record())
+
+    entry = record()
+    del entry["finding_claims_cms"]
+
+    log = tmp_path / "findings.jsonl"
+    log.write_bytes(prefix + encode_record(entry))
+
+    assert reader(
+        str(log),
+        "unused",
+        trusted_boundary=audit_boundary.describe_prefix(prefix),
+    ) == 1
+
+    assert "record 2: missing sealed-answer field" in (
+        capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize("length", [32, 33, 48, 63, 64])
+def test_historical_nonce_contract(length):
+    import audit_boundary
+
+    entry = legacy_record()
+    entry["nonce"] = "a" * length
+
+    data = encode_record(entry)
+    boundary = audit_boundary.describe_prefix(data)
+
+    assert audit_boundary.verify_prefix(data, boundary) == len(data)
+
+
+@pytest.mark.parametrize("nonce", [
+    "a" * 31,
+    "a" * 65,
+    "g" * 32,
+    "A" * 32,
+])
+def test_invalid_historical_nonce_refused(nonce):
+    import audit_boundary
+
+    entry = legacy_record()
+    entry["nonce"] = nonce
+
+    with pytest.raises(ValueError, match="nonce"):
+        audit_boundary.describe_prefix(encode_record(entry))

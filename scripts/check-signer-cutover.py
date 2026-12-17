@@ -421,6 +421,7 @@ def verify(sha, image, evidence, statement, signature):
     for name in (
         "check-signer-cutover.py",
         "activate-review-signer.py",
+        "audit_boundary.py",
         "verify-signer-provenance.py",
         "verify-review-signer.py",
     ):

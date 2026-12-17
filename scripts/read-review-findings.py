@@ -11,10 +11,24 @@ Readable metadata is still printed. This reader does not authenticate the entire
 ships is LibreSSL, which cannot open these records.
 
 Usage: read-review-findings.py LOG PRIVATE_KEY
+
+Historical V1 records require all three options:
+  --boundary
+  --boundary-signature
+  --founder-key
+
+The founder public key must be independently trusted.
+Without these options, only V2 records are accepted.
 """
+import argparse
+import io
 import json
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audit_boundary
 
 
 def open_answer(cms: str, key: str):
@@ -29,15 +43,38 @@ def open_answer(cms: str, key: str):
     return json.loads(r.stdout)
 
 
-def main(log: str, key: str) -> int:
+def main(log: str, key: str, *, trusted_boundary=None) -> int:
     version = subprocess.run(["openssl", "version"], capture_output=True, text=True).stdout
     if not version.startswith("OpenSSL ") or int(version.split()[1].split(".")[0]) < 3:
         sys.exit(f"OpenSSL 3 or later is required; this openssl is {version.strip() or 'unknown'}")
     failed = 0
-    with open(log, encoding="utf-8") as lines:
+    data = Path(log).read_bytes()
+    prefix_size = 0
+
+    if trusted_boundary is not None:
+        try:
+            prefix_size = audit_boundary.verify_prefix(
+                data, trusted_boundary
+            )
+        except (ValueError, TypeError, RecursionError) as error:
+            print(f"audit boundary refused: {error}", file=sys.stderr)
+            return 1
+
+    offset = 0
+
+    with io.BytesIO(data) as lines:
         for number, line in enumerate(lines, 1):
+            offset += len(line)
+
+            if not line.endswith(b"\n"):
+                failed = 1
+                print(
+                    f"record {number}: incomplete record",
+                    file=sys.stderr,
+                )
+                continue
             try:
-                entry = json.loads(line)
+                entry = audit_boundary.decode(line)
             except ValueError:
                 failed = 1
                 print(f"record {number}: not a JSON record", file=sys.stderr)
@@ -45,6 +82,13 @@ def main(log: str, key: str) -> int:
             if not isinstance(entry, dict):
                 failed = 1
                 print(f"record {number}: not a JSON object", file=sys.stderr)
+                continue
+
+            if offset <= prefix_size:
+                entry = audit_boundary.validate_v1(entry)
+                entry["answer"] = None
+                entry["audit_format"] = "V1_LEGACY_REDACTED"
+                print(json.dumps(entry, indent=2, sort_keys=True))
                 continue
 
             present = "finding_claims_cms" in entry
@@ -88,7 +132,70 @@ def main(log: str, key: str) -> int:
     return failed
 
 
+def cli():
+    parser = argparse.ArgumentParser(
+        description="Read offline review audit evidence."
+    )
+
+    parser.add_argument("log")
+    parser.add_argument("private_key")
+    parser.add_argument("--boundary", type=Path)
+    parser.add_argument("--boundary-signature", type=Path)
+    parser.add_argument("--founder-key", type=Path)
+    parser.add_argument("--release-sha")
+    parser.add_argument("--image-id")
+    parser.add_argument("--previous-container")
+
+    args = parser.parse_args()
+
+    supplied = (
+        args.boundary,
+        args.boundary_signature,
+        args.founder_key,
+        args.release_sha,
+        args.image_id,
+        args.previous_container,
+    )
+
+    if any(supplied) and not all(supplied):
+        parser.error(
+            "all boundary authentication and transition "
+            "identity arguments must be supplied together"
+        )
+
+    boundary = None
+
+    try:
+        if all(supplied):
+            boundary = audit_boundary.verify_authorization(
+                args.boundary,
+                args.boundary_signature,
+                args.founder_key,
+            )
+
+            boundary = audit_boundary.verify_transition(
+                boundary,
+                args.release_sha,
+                args.image_id,
+                args.previous_container,
+            )
+
+        return main(
+            args.log,
+            args.private_key,
+            trusted_boundary=boundary,
+        )
+
+    except (
+        ValueError,
+        OSError,
+        TypeError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ) as error:
+        print(f"audit reader refused: {error}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit(__doc__)
-    sys.exit(main(*sys.argv[1:]))
+    sys.exit(cli())
