@@ -306,6 +306,16 @@ incomplete evidence. A torn log line is not covered. It needs
 repair first, because the statement binds only a well-formed
 log.
 
+Founder key rotation: each recovery record stays bound to the
+founder key that signed it. After any recovery has been recorded,
+replacing founder.pub makes every earlier recovery record fail
+verification, and the signer refuses all reviews (503, the log
+cannot be verified safely). A new recovery statement cannot
+clear this. Before rotating the founder key on a log that holds
+recovery records, archive that log offline and start a new one,
+in a founder-authorized step. It fails closed; it is never a
+silent clear.
+
 The signer holds no decryption key. Each audit private key
 stays with its holder, off the server.
 
