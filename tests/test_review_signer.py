@@ -1008,7 +1008,9 @@ def test_a_failed_write_le_2e4f38f77b(k, tmp_path, monkeypatch, verdict):
     monkeypatch.setattr(rs.os, "write", real_write)
     assert status == 502 and "attestation" not in answer and log.read_bytes() == before
     assert "signature" not in answer
-    assert signer(k, Reasoner(), findings_log=str(log)).handle(request(k, packet(nonce="ef" * 16)))[0] == 200
+    # A lost rejection fails closed, durably; a lost approval loses nothing and the next review proceeds.
+    after = signer(k, Reasoner(), findings_log=str(log)).handle(request(k, packet(nonce="ef" * 16)))[0]
+    assert after == (200 if verdict == "APPROVE" else 503)
     assert all(json.loads(line) for line in log.read_text().splitlines())   # every line is a whole record
 
 
@@ -2414,7 +2416,7 @@ def test_audit_directory_fsync_failure(
         assert pending.exists()
         assert after == before
     else:
-        assert not pending.exists()
+        assert pending.exists() == (verdict == "REJECT")    # an unproven rejection record fails closed
         assert after.startswith(before)
         entries = [
             json.loads(line)
@@ -2443,7 +2445,7 @@ def test_audit_directory_fsync_failure(
         request(k, packet(nonce="12" * 16))
     )
 
-    if phase == "begin":
+    if phase == "begin" or verdict == "REJECT":
         assert status == 503
         assert restarted_reasoner.calls == []
         assert "signature" not in answer
@@ -2917,3 +2919,129 @@ def test_real_http_invalid_2f5f78ca5a(
         server.server_close()
         thread.join(timeout=5)
         assert not thread.is_alive()
+
+
+def _recovery(k, tmp_path, log, signed_by="founder"):
+    """The founder's statement over the log exactly as it is now, installed as the signer reads it."""
+    path = tmp_path / "audit-recovery.json"
+    statement = json.dumps({"action": rs.AUDIT_RECOVERY_ACTION,
+                            "findings_log_sha256": hashlib.sha256(log.read_bytes()).hexdigest()}).encode()
+    path.write_bytes(statement)
+    (tmp_path / "audit-recovery.json.sig").write_text(rg.sign(statement, k[signed_by][0], rs.NS_AUDIT_RECOVERY))
+    return str(path)
+
+
+def _blocked(k, tmp_path, monkeypatch, verdict="REJECT"):
+    """A signer whose rejection (or invalid answer) could not be sealed, and its log."""
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    assert s.handle(request(k))[0] == 200
+    with monkeypatch.context() as m:
+        real = rs.seal_answer                         # the readiness self-test still seals; the answer does not
+        m.setattr(rs, "seal_answer", lambda answer, certs: real(answer, certs) if answer == ["ready"]
+                  else (_ for _ in ()).throw(rs.SealFailed("synthetic")))
+        reasoner = Reasoner(verdict=verdict) if verdict != "INVALID" else Reasoner(ok=False)
+        s.ask = reasoner
+        status, answer = s.handle(request(k, packet(nonce="cd" * 16)))
+    assert status == 502 and "signature" not in answer
+    assert "answer_not_sealed" in json.loads(log.read_text().splitlines()[-1])["findings"]
+    return s, log
+
+
+@pytest.mark.parametrize("verdict", ["REJECT", "INVALID"])
+def test_seal_failure_fails_closed(k, tmp_path, monkeypatch, verdict):
+    s, log = _blocked(k, tmp_path, monkeypatch, verdict)
+    before, reasoner = log.read_bytes(), Reasoner()
+    s.ask = reasoner                                  # recipients work again: still refused
+    status, answer = s.handle(request(k, packet(nonce="ef" * 16)))
+    assert status == 503 and "audit failure" in answer["error"]
+    assert reasoner.calls == [] and log.read_bytes() == before
+    assert "adds x without a check" not in log.read_text()      # never the plaintext claim
+
+
+def test_seal_failure_survives_restart(k, tmp_path, monkeypatch):
+    _, log = _blocked(k, tmp_path, monkeypatch)
+    restarted, reasoner = signer(k, Reasoner(), findings_log=str(log)), Reasoner()
+    restarted.ask = reasoner
+    assert restarted.handle(request(k, packet(nonce="ef" * 16)))[0] == 503
+    assert reasoner.calls == []
+
+
+def test_unrecorded_rejection_fails_closed(k, tmp_path, monkeypatch):
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    assert s.handle(request(k))[0] == 200
+    s.ask = Reasoner(verdict="REJECT")
+    with monkeypatch.context() as m:
+        m.setattr(s, "_append", lambda entry, path=None: False)
+        assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 502
+    assert (tmp_path / "findings.jsonl.pending").exists()
+    assert signer(k, Reasoner(), findings_log=str(log)).handle(request(k, packet(nonce="ef" * 16)))[0] == 503
+
+
+def test_founder_recovery_resumes(k, tmp_path, monkeypatch):
+    _, log = _blocked(k, tmp_path, monkeypatch)
+    before = log.read_bytes()
+    s = signer(k, Reasoner(), findings_log=str(log), audit_recovery=_recovery(k, tmp_path, log))
+    assert s.handle(request(k, packet(nonce="ef" * 16)))[0] == 200
+    lines = log.read_bytes()[len(before):].splitlines()
+    assert set(json.loads(lines[0])) == {"audit_recovery"}         # auditable, in the log itself
+    assert json.loads(lines[1])["verdict"] == "APPROVE"
+    # Re-verified on every load: a restart without the statement file keeps working.
+    assert signer(k, Reasoner(), findings_log=str(log)).handle(request(k, packet(nonce="12" * 16)))[0] == 200
+
+
+@pytest.mark.parametrize("case", ["not-founder", "stale", "forged-line"])
+def test_bad_recovery_refused(k, tmp_path, monkeypatch, case):
+    _, log = _blocked(k, tmp_path, monkeypatch)
+    path = _recovery(k, tmp_path, log, "agent" if case == "not-founder" else "founder")
+    if case == "stale":                               # the log changed after the founder signed
+        with log.open("ab") as f:
+            f.write(b'{"verdict": "APPROVE", "findings": []}\n')
+    if case == "forged-line":                         # a recovery line written into the log by someone else
+        path = None
+        with log.open("ab") as f:
+            f.write((json.dumps({"audit_recovery": {"statement": "{}", "signature": "x"}}) + "\n").encode())
+    before = log.read_bytes()
+    s = signer(k, Reasoner(), findings_log=str(log), audit_recovery=path)
+    assert s.handle(request(k, packet(nonce="ef" * 16)))[0] == 503
+    assert log.read_bytes() == before
+
+
+def test_recovery_needs_a_failure(k, tmp_path):
+    log = tmp_path / "findings.jsonl"
+    assert signer(k, Reasoner(), findings_log=str(log)).handle(request(k))[0] == 200
+    before = log.read_bytes()
+    s = signer(k, Reasoner(), findings_log=str(log), audit_recovery=_recovery(k, tmp_path, log))
+    assert s.handle(request(k, packet(nonce="ef" * 16)))[0] == 200
+    assert not any("audit_recovery" in json.loads(l) for l in log.read_bytes()[len(before):].splitlines())
+
+
+def test_concurrent_review_refused(k, tmp_path, monkeypatch):
+    """A rejection whose seal fails while an approval is in flight: the approval is not signed."""
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    assert s.handle(request(k))[0] == 200
+    gate, rejected = threading.Event(), threading.Event()
+    approve = Reasoner()
+
+    def ask(body):
+        if json.loads(body["prompt"][body["prompt"].index('{"kind": "release"'):])["nonce"] == "cd" * 16:
+            out = Reasoner(verdict="REJECT")(body)
+            rejected.set()
+            return out
+        gate.wait(10)                                 # answers only after the failed rejection is recorded
+        return approve(body)
+    s.ask = ask
+    real = rs.seal_answer
+    monkeypatch.setattr(rs, "seal_answer", lambda answer, certs: (_ for _ in ()).throw(rs.SealFailed("x"))
+                        if answer != ["ready"] else real(answer, certs))
+    results = {}
+    t = threading.Thread(target=lambda: results.setdefault("approve", s.handle(request(k, packet(nonce="ef" * 16)))))
+    t.start()
+    results["reject"] = s.handle(request(k, packet(nonce="cd" * 16)))
+    gate.set()
+    t.join(20)
+    assert results["reject"][0] == 502 and results["approve"][0] == 502
+    assert "signature" not in results["approve"][1]
+    assert [json.loads(l)["verdict"] for l in log.read_text().splitlines()] == ["APPROVE", "REJECT"]

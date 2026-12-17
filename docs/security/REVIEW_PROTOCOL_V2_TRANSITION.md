@@ -260,6 +260,52 @@ The digest identifies the original answer but does not replace
 its evidence. A signed rejection requires successful sealing
 and durable persistence of the complete structured answer.
 
+### Durable fail-closed audit failure
+
+A rejection or invalid answer that cannot be sealed, or whose
+record cannot be written, blocks the signer. The block refuses
+every later review with HTTP 503 before the model is asked, and
+readiness reports it.
+
+- An unsealed answer: its answer_not_sealed record stays in the
+  log. Every load sees the record and blocks again.
+- An unwritten record: the log's existing pending marker
+  (findings.jsonl.pending) is left in place. If even that cannot
+  be created, the running process stays blocked.
+
+Neither a restart nor valid recipients clear the block. Nothing
+unencrypted is persisted.
+
+Recovery is founder-only:
+
+1. Copy findings.jsonl off the host and read it offline with
+   scripts/read-review-findings.py.
+2. Compute the log's sha256 exactly as it is on the host.
+3. Sign the statement with the founder SSH key, namespace
+   acthelm-review-audit-recovery-v1:
+   `{"action": "resolve-audit-failure", "findings_log_sha256": "<sha256>"}`
+   Sign the file's exact bytes:
+   `ssh-keygen -Y sign -f <founder key> -n acthelm-review-audit-recovery-v1 audit-recovery.json`
+4. Install the statement and its signature as
+   /etc/review-signer/audit-recovery.json and audit-recovery.json.sig.
+   The container reads them under /run/review-signer.
+
+On its next readiness check, the signer verifies the signature
+and confirms that the statement names the current log exactly.
+It then appends {"audit_recovery": {statement, signature}} to
+the log and removes the pending marker.
+
+Every later load re-verifies each recovery record against the
+bytes before it. A forged or altered recovery record blocks the
+log. A stale statement (the log changed after signing) does
+nothing. A recovery with no failure to resolve is not written.
+
+The recovery acknowledges the failure. It does not recover the
+lost answer: the reader still reports the unsealed record as
+incomplete evidence. A torn log line is not covered. It needs
+repair first, because the statement binds only a well-formed
+log.
+
 The signer holds no decryption key. Each audit private key
 stays with its holder, off the server.
 
@@ -421,16 +467,18 @@ answer when decryption succeeds. Missing required evidence,
 failed sealing, malformed records and decryption failures
 produce exit status 1.
 
-A null answer is legitimate for an approval or an invalid
-review without an answer. A rejection requires sealed evidence.
+A null answer is legitimate only for an approval. Rejections and
+invalid answers require sealed evidence: the signer seals even an
+empty or null reviewer envelope. Each audit_recovery record is
+printed. The reader checks that the record binds the exact bytes
+before it; the signer verifies its founder signature.
 The answer_not_sealed marker or retained answer digest/size
 indicates incomplete evidence, not a successful inspection.
 
 This reader does not authenticate the entire log. Record
 deletion and arbitrary metadata modification are not generally
 detectable. In particular, an INVALID record whose sealed
-answer is replaced by null may be indistinguishable from
-an INVALID record that originally had no answer.
+answer is replaced by null is reported as missing evidence.
 
 The script passes openssl the key alone. With -recip, openssl
 picks one entry by the certificate's issuer and serial number,

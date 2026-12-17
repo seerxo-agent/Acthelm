@@ -21,6 +21,7 @@ The founder public key must be independently trusted.
 Without these options, only V2 records are accepted.
 """
 import argparse
+import hashlib
 import io
 import json
 import re
@@ -235,6 +236,26 @@ def main(log: str, key: str, *, trusted_boundary=None) -> int:
                 entry = audit_boundary.validate_v1(entry)
                 entry["answer"] = None
                 entry["audit_format"] = "V1_LEGACY_REDACTED"
+                print(json.dumps(entry, indent=2, sort_keys=True))
+                continue
+
+            if "audit_recovery" in entry:
+                # A founder recovery statement ending an audit failure. It acknowledges the failure; the records it
+                # follows stay reported as they are. The signer verifies its signature on every load; here its binding
+                # to the exact preceding bytes is checked.
+                recovery = entry.get("audit_recovery")
+                try:
+                    statement = json.loads(recovery["statement"])
+                    bound = statement == {
+                        "action": "resolve-audit-failure",
+                        "findings_log_sha256": hashlib.sha256(data[:offset - len(line)]).hexdigest(),
+                    } and set(entry) == {"audit_recovery"} and set(recovery) == {"statement", "signature"}
+                except (TypeError, KeyError, ValueError):
+                    bound = False
+                if not bound:
+                    failed = 1
+                    print(f"record {number}: audit recovery does not bind the preceding log", file=sys.stderr)
+                entry["answer"] = None
                 print(json.dumps(entry, indent=2, sort_keys=True))
                 continue
 

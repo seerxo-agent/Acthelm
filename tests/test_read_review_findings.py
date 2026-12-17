@@ -460,3 +460,19 @@ def test_v2_line_zero(reader, tmp_path, capsys, monkeypatch):
 
     assert reader(str(log), "unused") == 0
     assert json.loads(capsys.readouterr().out)["answer"] == answer
+
+
+def test_audit_recovery_record(reader, tmp_path, capsys):
+    import hashlib
+    failure = json.dumps(record(findings=["SECURITY", "answer_not_sealed"])).encode() + b"\n"
+    statement = json.dumps({"action": "resolve-audit-failure",
+                            "findings_log_sha256": hashlib.sha256(failure).hexdigest()})
+    recovery = json.dumps({"audit_recovery": {"statement": statement, "signature": "sig"}}).encode() + b"\n"
+    log = tmp_path / "findings.jsonl"
+    log.write_bytes(failure + recovery)
+    assert reader(str(log), "unused") == 1           # the lost answer is still reported, never recovered
+    err = capsys.readouterr().err
+    assert "record 1: incomplete audit evidence" in err and "record 2" not in err
+    log.write_bytes(recovery + failure)               # bound to other bytes than the ones before it
+    assert reader(str(log), "unused") == 1
+    assert "record 1: audit recovery does not bind" in capsys.readouterr().err

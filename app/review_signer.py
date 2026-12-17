@@ -31,6 +31,14 @@ If a valid verdict cannot be recorded completely, nothing is signed. A rejection
 is recorded as an audit failure with safe metadata, marked answer_not_sealed, and is never signed. Standard
 library only.
 
+Audit failures fail closed, durably. A rejection or invalid answer that cannot be sealed leaves its answer_not_sealed
+record in the log; one that cannot be recorded at all leaves the log's pending marker (or, if even that fails, blocks
+this process). Either refuses every later review (503) across restarts, whatever the recipients become. Only a founder
+SSH signature (NS_AUDIT_RECOVERY) over {"action": "resolve-audit-failure", "findings_log_sha256": <sha256 of the
+whole log as it is>}, installed as AUDIT_RECOVERY and AUDIT_RECOVERY + ".sig", ends it: the signer appends the
+statement and signature to the log, where every later load verifies them again against the bytes before them, and
+removes the marker. It acknowledges the failure; the lost answer stays lost (the reader still reports it).
+
 Nonces survive restarts: each authenticated nonce is appended and fsynced to NONCE_STORE (0600, the same volume)
 before the reasoner is asked, so a request interrupted by a crash stays used. A store that cannot be read or holds a
 corrupt record refuses every request (503) until an operator repairs it. An unterminated line is corruption:
@@ -77,6 +85,9 @@ REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
 # concatenated, with the founder SSH key in this namespace; the signer encrypts to nothing else. Founder decision of
 # 2026-12-15: the founder and at least one operator, each with a separate key. No private key reaches the server.
 NS_AUDIT_RECIPIENT = "acthelm-review-audit-recipient-v1"
+NS_AUDIT_RECOVERY = "acthelm-review-audit-recovery-v1"   # founder only: resolve a durable audit failure
+AUDIT_RECOVERY = "/run/review-signer/audit-recovery.json"
+AUDIT_RECOVERY_ACTION = "resolve-audit-failure"
 OPENSSL = "/usr/bin/openssl"          # the pinned Debian openssl in the signer image (Dockerfile review-signer)
 OPENSSL_TIMEOUT_S = 30
 MIN_RECIPIENTS = 2
@@ -246,7 +257,8 @@ def seal_answer(answer, certs: bytes) -> str:
 class Signer:
     def __init__(self, key_path: str, requester_key: str | None, ask, clock=None, findings_log: str | None = None,
                  require_findings_log: bool = False, audit_cert: str | None = None, audit_sig: str | None = None,
-                 founder_key: str | None = None, nonce_store: str | None = None):
+                 founder_key: str | None = None, nonce_store: str | None = None,
+                 audit_recovery: str | None = None):
         self.key_path, self.requester_key, self.ask = Path(key_path), requester_key, ask
         self.audit = (audit_cert, audit_sig, founder_key)
         self.require_findings_log = require_findings_log
@@ -260,6 +272,8 @@ class Signer:
         self.nonces_loaded = self.nonce_store is None
         self.nonce_owner: int | None = None          # held for the process lifetime: one signer per store
         self.findings_blocked = False
+        self.audit_failure = False                   # the log holds an answer_not_sealed record no recovery follows
+        self.audit_recovery = audit_recovery
         self.lock = threading.Lock()
         self.log_lock = threading.RLock()   # one record at a time: a failed write's truncate must not cut another
 
@@ -277,8 +291,12 @@ class Signer:
             return "the review findings log is not configured: verdicts would go unrecorded"
         if self.findings_log is not None:
             with self.log_lock:
+                self._apply_audit_recovery()
                 if not self._findings_ready():
                     return "the review findings log cannot be verified safely"
+                if self.audit_failure:
+                    return ("an unresolved audit failure blocks reviews: an answer could not be sealed; "
+                            "a founder-signed audit recovery statement is required")
             recipient = audit_recipient(*self.audit)
             if recipient is None:
                 return "no founder-signed, currently valid audit recipients (founder and operator): answers could not be sealed"
@@ -422,15 +440,28 @@ class Signer:
         return fd
 
     def _validate_findings(self, fd: int) -> bool:
-        """Check JSONL framing without rewriting historical V1 or V2 records."""
+        """Check JSONL framing without rewriting historical V1 or V2 records, and set audit_failure: an
+        answer_not_sealed record that no valid recovery record follows. An invalid recovery record fails."""
         try:
             os.lseek(fd, 0, os.SEEK_SET)
+            prefix = hashlib.sha256()
+            failure = False
             with os.fdopen(os.dup(fd), "rb") as stream:
                 for raw in stream:
                     if not raw.endswith(b"\n"):
                         return False
-                    if not isinstance(json.loads(raw), dict):
+                    record = json.loads(raw)
+                    if not isinstance(record, dict):
                         return False
+                    if "audit_recovery" in record:
+                        if set(record) != {"audit_recovery"} or not self._recovery_valid(
+                                record["audit_recovery"], prefix.hexdigest()):
+                            return False
+                        failure = False
+                    elif isinstance(record.get("findings"), list) and "answer_not_sealed" in record["findings"]:
+                        failure = True
+                    prefix.update(raw)
+            self.audit_failure = failure
             os.fsync(fd)
             dfd = os.open(
                 self.findings_log.parent,
@@ -443,6 +474,65 @@ class Signer:
             return True
         except (OSError, ValueError, RecursionError):
             return False
+
+    def _recovery_valid(self, recovery, log_sha256: str) -> bool:
+        """A founder-signed statement resolving the audit failures in exactly the log whose sha256 is given."""
+        if not (isinstance(recovery, dict) and set(recovery) == {"statement", "signature"}
+                and isinstance(recovery["statement"], str) and isinstance(recovery["signature"], str)
+                and self.audit[2]):
+            return False
+        try:
+            statement = json.loads(recovery["statement"])
+        except ValueError:
+            return False
+        return (statement == {"action": AUDIT_RECOVERY_ACTION, "findings_log_sha256": log_sha256}
+                and rg.verify(recovery["statement"].encode(), recovery["signature"], self.audit[2],
+                              NS_AUDIT_RECOVERY))
+
+    def _apply_audit_recovery(self) -> None:
+        """Called under log_lock. If the log is blocked (an audit failure, the pending marker or an unproven
+        rollback) and the installed founder statement names the sha256 of the log exactly as it is now, append it
+        to the log and clear the block. A stale statement, a torn log or any error changes nothing."""
+        if self.audit_recovery is None or self.findings_log is None:
+            return
+        try:
+            recovery = {"statement": Path(self.audit_recovery).read_bytes().decode(),
+                        "signature": Path(self.audit_recovery + ".sig").read_bytes().decode()}
+        except (OSError, UnicodeDecodeError):
+            return
+        fd = self._open_log(self.findings_log, os.O_RDWR)
+        if fd is None:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            pending = self._findings_pending_exists()
+            if not self._validate_findings(fd) or not (self.audit_failure or pending or self.findings_blocked):
+                return
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), "rb") as stream:
+                current = hashlib.sha256(stream.read()).hexdigest()
+            if not self._recovery_valid(recovery, current):
+                return
+            if not pending:
+                self._begin_findings_transaction()
+            _write_all(fd, (json.dumps({"audit_recovery": recovery}, sort_keys=True) + "\n").encode())
+            self._finish_findings_transaction()
+            self.findings_blocked = self.audit_failure = False
+            print("review-signer: audit failure resolved by a founder-signed recovery statement", file=sys.stderr,
+                  flush=True)
+        except OSError:
+            return
+        finally:
+            os.close(fd)
+
+    def _fail_closed(self) -> None:
+        """A rejection or invalid answer could not be recorded: block this process and, through the pending marker,
+        every later one until a founder recovery statement."""
+        self.findings_blocked = True
+        try:
+            self._begin_findings_transaction()
+        except OSError:                              # already present, or the volume fails: the process stays blocked
+            pass
 
     def _findings_pending(self) -> Path:
         return self.findings_log.with_name(
@@ -695,6 +785,8 @@ class Signer:
                         entry["answer_verdict"], entry["answer_reasons"] = _allowlisted(output)
         with self.log_lock:
             recorded = self._append(entry)
+            if not recorded and att["verdict"] != "APPROVE":
+                self._fail_closed()
         return recorded and (invalid or not seal_failed)
 
     def _append(self, entry: dict, path: Path | None = None) -> bool:
@@ -711,7 +803,7 @@ class Signer:
             if is_findings:
                 if self._findings_pending_exists():
                     return False
-                if not self._validate_findings(fd):
+                if not self._validate_findings(fd) or self.audit_failure:
                     return False
             start = os.fstat(fd).st_size
             data = (json.dumps(entry, sort_keys=True) + "\n").encode()
@@ -992,7 +1084,7 @@ def main() -> int:
                     findings_log=FINDINGS_LOG, require_findings_log=True,
                     audit_cert=os.environ.get("REVIEW_AUDIT_RECIPIENT"),
                     audit_sig=os.environ.get("REVIEW_AUDIT_RECIPIENT_SIG"), founder_key=founder_key,
-                    nonce_store=NONCE_STORE)
+                    nonce_store=NONCE_STORE, audit_recovery=AUDIT_RECOVERY)
     if signer.key_ready():
         print(f"review-signer: {signer.key_ready()}; requests will be refused", file=sys.stderr)
     serve(os.environ["REVIEW_SIGNER_SOCKET"], signer).serve_forever()
