@@ -592,9 +592,9 @@ class Signer:
               and result.get("model") == rg.REVIEW_MODEL and result.get("effort") == rg.REVIEW_EFFORT)
         answer = (
             result.get("output")
-            if isinstance(result, dict) and "output" in result
+            if isinstance(result, dict) and result.get("output") is not None
             else {"invalid_response_envelope": result}
-        )   # kept, sealed, even when not accepted
+        )   # kept, sealed, even when not accepted; a null output keeps its whole envelope
         output = answer if ok else None
         if not rg.valid_review_output(output, packet):
             kept = self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,

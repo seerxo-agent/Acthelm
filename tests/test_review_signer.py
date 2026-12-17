@@ -2622,6 +2622,8 @@ def test_malformed_http_re_c715356183(
 @pytest.mark.parametrize("value", [
     None, False, 123, "PRIVATE_SOURCE_SENTINEL",
     ["PRIVATE_SOURCE_SENTINEL"],
+    {"health": "AVAILABLE", "output": None,
+     "error": "PRIVATE_SOURCE_SENTINEL"},
 ])
 def test_invalid_response__a757a7f51e(
     k, tmp_path, monkeypatch, value

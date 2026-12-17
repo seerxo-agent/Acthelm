@@ -71,6 +71,7 @@ def record(verdict="REJECT", cms=None, **extra):
     record(findings="SECURITY"),
     record(verdict="APPROVE", findings=["DEFECT"]),
     record(verdict="INVALID", finding_count=1),
+    record(verdict="INVALID", findings=["invalid_review_output"]),
     record(
         verdict="INVALID",
         findings=["invalid_review_output", "answer_not_sealed"],
@@ -110,17 +111,9 @@ def test_removed_cms_field_fails(
     assert "missing sealed-answer field" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("verdict,findings", [
-    ("APPROVE", []),
-    ("INVALID", ["invalid_review_output"]),
-])
-def test_legitimate_absent_answer(
-    reader, tmp_path, capsys, verdict, findings
-):
+def test_legitimate_absent_answer(reader, tmp_path, capsys):
     log = tmp_path / "findings.jsonl"
-    entry = record(
-        verdict=verdict, findings=findings, finding_count=0
-    )
+    entry = record(verdict="APPROVE", findings=[], finding_count=0)
     log.write_text(json.dumps(entry) + "\n")
 
     assert reader(str(log), "unused") == 0

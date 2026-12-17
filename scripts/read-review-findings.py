@@ -5,7 +5,7 @@ For the founder and each enrolled operator, on their own machine, with their own
 audit private key must not reach it. Copy /var/lib/review-signer/findings.jsonl off the host first.
 
 Each record is printed as JSON with its plaintext metadata and "answer": the reviewer's whole structured answer, also
-for INVALID (never signed) ones. A legitimate approval or an invalid review without an answer has a null answer.
+for INVALID (never signed) ones. Only a legitimate approval has a null answer: an invalid review always keeps one.
 Missing required evidence, failed sealing, malformed records and decryption failures are reported with exit status 1.
 Readable metadata is still printed. This reader does not authenticate the entire log or detect every record deletion. Standard library and OpenSSL 3 or later only: the `openssl` macOS
 ships is LibreSSL, which cannot open these records.
@@ -263,11 +263,7 @@ def main(log: str, key: str, *, trusted_boundary=None) -> int:
                     if verdict == "APPROVE":
                         if findings or entry.get("finding_count") != 0:
                             raise ValueError("inconsistent approval metadata")
-                    elif verdict == "INVALID":
-                        if (findings != ["invalid_review_output"]
-                                or entry.get("finding_count") != 0):
-                            raise ValueError("inconsistent invalid-answer metadata")
-                    else:
+                    else:   # the signer seals every invalid answer, even an empty envelope
                         raise ValueError("missing required sealed answer")
                 else:
                     if not isinstance(cms, str) or not cms.strip():
