@@ -326,9 +326,21 @@ Copy the log off the server, then on the operator's machine:
     python3 scripts/read-review-findings.py \
         findings.jsonl NAME.key
 
-It prints each record with the reviewer's exact answer, for
-rejections and invalid answers alike, and exits 1 if a record
-cannot be opened with this key or was altered.
+It prints readable record metadata and the exact sealed
+answer when decryption succeeds. Missing required evidence,
+failed sealing, malformed records and decryption failures
+produce exit status 1.
+
+A null answer is legitimate for an approval or an invalid
+review without an answer. A rejection requires sealed evidence.
+The answer_not_sealed marker or retained answer digest/size
+indicates incomplete evidence, not a successful inspection.
+
+This reader does not authenticate the entire log. Record
+deletion and arbitrary metadata modification are not generally
+detectable. In particular, an INVALID record whose sealed
+answer is replaced by null may be indistinguishable from
+an INVALID record that originally had no answer.
 
 The script passes openssl the key alone. With -recip, openssl
 picks one entry by the certificate's issuer and serial number,

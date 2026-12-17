@@ -5,8 +5,9 @@ For the founder and each enrolled operator, on their own machine, with their own
 audit private key must not reach it. Copy /var/lib/review-signer/findings.jsonl off the host first.
 
 Each record is printed as JSON with its plaintext metadata and "answer": the reviewer's whole structured answer, also
-for INVALID (never signed) ones; null when nothing was sealed. A record this key cannot open is reported and the exit
-status is 1; its other fields are still printed. Standard library and OpenSSL 3 or later only: the `openssl` macOS
+for INVALID (never signed) ones. A legitimate approval or an invalid review without an answer has a null answer.
+Missing required evidence, failed sealing, malformed records and decryption failures are reported with exit status 1.
+Readable metadata is still printed. This reader does not authenticate the entire log or detect every record deletion. Standard library and OpenSSL 3 or later only: the `openssl` macOS
 ships is LibreSSL, which cannot open these records.
 
 Usage: read-review-findings.py LOG PRIVATE_KEY
@@ -41,10 +42,46 @@ def main(log: str, key: str) -> int:
                 failed = 1
                 print(f"record {number}: not a JSON record", file=sys.stderr)
                 continue
+            if not isinstance(entry, dict):
+                failed = 1
+                print(f"record {number}: not a JSON object", file=sys.stderr)
+                continue
+
+            present = "finding_claims_cms" in entry
             cms = entry.pop("finding_claims_cms", None)
+            entry["answer"] = None
+
             try:
-                entry["answer"] = open_answer(cms, key) if cms else None
-            except ValueError as error:
+                verdict = entry.get("verdict")
+                findings = entry.get("findings", [])
+
+                if not isinstance(findings, list):
+                    raise ValueError("invalid findings metadata")
+
+                if not present:
+                    raise ValueError("missing sealed-answer field")
+
+                if ("answer_not_sealed" in findings
+                        or "answer_sha256" in entry
+                        or "answer_bytes" in entry):
+                    raise ValueError("incomplete audit evidence: answer not sealed")
+
+                if cms is None:
+                    if verdict == "APPROVE":
+                        if findings or entry.get("finding_count") != 0:
+                            raise ValueError("inconsistent approval metadata")
+                    elif verdict == "INVALID":
+                        if (findings != ["invalid_review_output"]
+                                or entry.get("finding_count") != 0):
+                            raise ValueError("inconsistent invalid-answer metadata")
+                    else:
+                        raise ValueError("missing required sealed answer")
+                else:
+                    if not isinstance(cms, str) or not cms.strip():
+                        raise ValueError("invalid sealed-answer field")
+                    entry["answer"] = open_answer(cms, key)
+
+            except (ValueError, OSError, subprocess.TimeoutExpired) as error:
                 failed = 1
                 print(f"record {number}: {error}", file=sys.stderr)
             print(json.dumps(entry, indent=2, sort_keys=True))
