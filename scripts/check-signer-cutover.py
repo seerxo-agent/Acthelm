@@ -162,7 +162,8 @@ with tempfile.TemporaryDirectory(dir=nonce.parent) as scratch:
         sys.exit(why)
 
     used = len(json.dumps({
-        "created": signer.nonces_created
+        "created": signer.nonces_created,
+        "clock_floor": signer.clock_floor,
     }).encode()) + 1
 
     used += sum(

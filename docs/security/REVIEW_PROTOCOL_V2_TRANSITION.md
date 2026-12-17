@@ -220,12 +220,19 @@ asked. The file is checked again when the record is written.
 A failed encryption, including one unusable certificate, never
 lets an approval through: an approval with no valid recipient
 at record time is not recorded and so not signed. A rejection
-whose claims cannot be sealed is still recorded, marked
-answer_not_sealed, with its verdict, finding kinds, reason
-codes and locations, and is signed, so the release is refused
-and why is kept. Only its free-text claims are lost. An answer
-that was already invalid leaves its metadata the same way.
-Plaintext claims and raw responses are never written.
+whose claims cannot be sealed is recorded as an incomplete
+audit record, marked answer_not_sealed, with its verdict,
+finding kinds, reason codes, locations, answer SHA-256 and
+byte count. No plaintext claims are retained.
+
+The signer returns HTTP 502 without an attestation or signature.
+The gateway records REVIEW_UNKNOWN as a final decision for that
+commit and counts it as a rejection on the release base.
+The same commit is not reviewed again.
+
+The digest identifies the original answer but does not replace
+its evidence. A signed rejection requires successful sealing
+and durable persistence of the complete structured answer.
 
 The signer holds no decryption key. Each audit private key
 stays with its holder, off the server.
@@ -418,6 +425,66 @@ is a storage fault, not the temporary startup refusal above.
 Keep scheduling paused, preserve the store and investigate
 before resuming. Never trim the tail to make the probe pass:
 it may contain a reservation already used for a review.
+
+### Persistent nonce clock floor
+
+The signer derives a durable clock floor from the store
+header and all persisted reservation timestamps.
+
+A reservation must be durable before the in-memory floor
+advances or expired nonce records are discarded.
+
+Compaction preserves the floor in the header together with
+all still-live reservations. Loading rejects malformed floors
+and clocks earlier than the persisted floor.
+
+Request freshness and the clock floor are checked again
+under the reservation lock after signature verification.
+
+A clock rollback is a storage/time safety refusal, not the
+temporary new-store readiness condition. Keep scheduling
+paused while investigating the clock and persistent state.
+
+Legacy headers remain readable. Their floor is derived
+from the creation timestamp and surviving reservations.
+This cannot recover reservations discarded by older code.
+
+Before transitioning from a legacy signer, stop the old
+signer, preserve its nonce store and verify trusted time.
+Keep review scheduling fenced for more than twice the
+request freshness window after the old signer has stopped.
+Do not proceed if clock continuity cannot be established.
+
+The activation script enforces a 601-second monotonic
+waiting period after verifying that the previous signer
+has stopped and automatic restart is disabled.
+
+Observed wall-clock rollback or wall-clock progress of
+600 seconds or less refuses activation.
+
+The previous container identity and stopped state are
+checked again after the waiting period and immediately
+before starting the candidate.
+
+A failed check must not start the candidate. Preserve
+the maintenance fence and investigate the interruption.
+
+This procedure assumes trusted time and founder-controlled
+serialization. Sampled clock checks cannot establish
+continuity against arbitrary clock manipulation.
+
+A compacted header containing clock_floor is incompatible
+with older signers that require exactly the created field.
+Do not remove the field, restore stale nonce state or
+downgrade automatically to bypass a readiness refusal.
+
+Any recovery must preserve the durable floor and existing
+reservations. An older signer must not be reactivated
+without a separately reviewed recovery procedure.
+
+The protection assumes trustworthy persistent storage.
+It does not establish safety against arbitrary clock
+manipulation combined with storage rollback or deletion.
 
 Remove only the transition marker and its dedicated drop-ins
 after successful acceptance. Restore the previously recorded

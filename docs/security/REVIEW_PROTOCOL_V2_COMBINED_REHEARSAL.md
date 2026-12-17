@@ -1,19 +1,26 @@
 # Combined V2 cutover rehearsal
 
-This file holds four separate records. The first is the rehearsal of this release, including its signer, which
-refuses incomplete nonce records, allows one signer process per nonce store, reloads the store after an unproven
-rollback, and keeps a refusal's verdict and reason codes when its answer cannot be sealed. The other three are earlier
-rehearsals of candidates 6698b31, 99a9382 and 9e05848, kept unchanged as historical evidence. They do not certify this
-release.
+This file contains historical rehearsal evidence.
 
-## Rehearsal of this release
+None of these records certifies the current release candidate.
+The signer, gateway, Dockerfile and cutover checks have changed
+since the most recent recorded rehearsal.
+
+In particular, the current signer refuses to sign a valid
+rejection when its complete findings cannot be sealed.
+
+Historical test results and artifact identities are retained
+for traceability, not as current release acceptance evidence.
+
+## Historical rehearsal of candidate 730e682
 
 Tested commit: `730e6820646617a3b9e75ac017f9ed727bba831a`
 
 Tested tree: `eeaa12dc7f8fd562a0272a50c4ead0b152ea5fb3`
 
-This release differs from the tested commit only in this file. The rehearsed inputs, by full Git blob ID. "Changed"
-means the file differs from the base `d8342f76a7b80e8fbebd6999e1b140acfd370d79`; its `index` line in the release
+The following blob IDs identify historical rehearsed inputs,
+not the current working tree. "Changed"
+means the historical file differs from the base `d8342f76a7b80e8fbebd6999e1b140acfd370d79`; its `index` line in the release
 diff carries an abbreviated form of this ID. An unchanged file has no `index` line.
 
 | File | Blob | Versus base |

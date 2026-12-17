@@ -94,7 +94,7 @@ CMD ["python", "-m", "app.reasoner"]
 # --------------------------------------------------------------------------- review signer
 # The only holder of the release reviewer key (docs/security/RELEASE_GATEWAY.md, F1): no model CLI, no npm, its own
 # uid. It asks company-reasoner for the review itself and signs only a strictly valid answer for the gateway.
-# Python 3.12.16 (CVE 2026-12345, tempfile cleanup race, in code the signer runs). Only this stage moved: the
+# Python 3.12.16. CVE-2026-12345 lists versions before 3.12.15 as affected, with platform caveats. Only this stage moved: the
 # reasoner, coder and api keep their base. The apt pins below are the current trixie versions on this base too.
 # Several pins name :amd64, the production host's architecture, so the stage is fixed to linux/amd64: a build on
 # another architecture then builds the same amd64 image instead of failing to resolve those packages.

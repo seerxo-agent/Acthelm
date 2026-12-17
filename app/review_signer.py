@@ -27,8 +27,8 @@ The signer holds no decryption key. This is encrypted retention, not the absence
 recipient's private key can read every answer sealed to it, and a compromised signer runtime sees answers in plaintext
 before they are sealed. An answer that fails validation is never signed; it is sealed the same way. Plaintext claims, the reasoner's
 response envelope, prompts and the diff are never persisted.
-If a valid verdict cannot be recorded, nothing is signed. A rejection whose claims cannot be sealed is recorded without
-them (verdict, kinds, reason codes, locations; marked answer_not_sealed) and signed; an approval never is. Standard
+If a valid verdict cannot be recorded completely, nothing is signed. A rejection whose claims cannot be sealed
+is recorded as an audit failure with safe metadata, marked answer_not_sealed, and is never signed. Standard
 library only.
 
 Nonces survive restarts: each authenticated nonce is appended and fsynced to NONCE_STORE (0600, the same volume)
@@ -98,8 +98,8 @@ def _allowlisted(answer) -> tuple:
 
 
 class SealFailed(Exception):
-    """The answer could not be encrypted. An approval is then not signed; a rejection or an invalid answer keeps its
-    metadata, marked answer_not_sealed."""
+    """The answer could not be encrypted. No affected verdict is signed; safe failure metadata is retained where
+    possible, marked answer_not_sealed."""
 
 
 def _certificates(recipients: bytes) -> list[bytes]:
@@ -180,6 +180,7 @@ class Signer:
         self.nonce_store = Path(nonce_store) if nonce_store else None   # None (tests): nonces live in memory only
         self.nonces: dict[str, float] = {}
         self.nonces_created: float | None = None     # the store's creation stamp: the transition fence
+        self.clock_floor: float | None = None
         self.nonces_loaded = self.nonce_store is None
         self.nonce_owner: int | None = None          # held for the process lifetime: one signer per store
         self.lock = threading.Lock()
@@ -239,6 +240,7 @@ class Signer:
 
             now = self.clock().timestamp()
             created = None
+            floor = None
             nonces = {}
             total = 0
 
@@ -257,10 +259,19 @@ class Signer:
                     record = json.loads(raw)
                     if created is None:
                         if not (isinstance(record, dict)
-                                and set(record) == {"created"}
-                                and _stamp(record["created"])):
+                                and set(record) in (
+                                    {"created"},
+                                    {"created", "clock_floor"},
+                                )
+                                and _stamp(record["created"])
+                                and _stamp(record.get(
+                                    "clock_floor", record["created"]
+                                ))):
                             return False
                         created = record["created"]
+                        floor = record.get("clock_floor", created)
+                        if floor < created:
+                            return False
                     else:
                         if not (isinstance(record, dict)
                                 and set(record) == {"nonce", "at"}
@@ -269,15 +280,38 @@ class Signer:
                             return False
 
                         at = record["at"]
-                        if now - at <= 2 * rg.CLOCK_SKEW_S:
-                            nonce = record["nonce"]
-                            nonces[nonce] = max(at, nonces.get(nonce, at))
+                        floor = max(floor, at)
+                        nonce = record["nonce"]
+                        nonces[nonce] = max(at, nonces.get(nonce, at))
 
             if created is None:
                 created = now
+                floor = now
                 _write_all(fd, (json.dumps({"created": created}) + "\n").encode())
 
-            self.nonces = nonces
+            # A previous compaction may have replaced the file
+            # without making the directory entry durable.
+            os.fsync(fd)
+            dfd = os.open(
+                self.nonce_store.parent,
+                os.O_RDONLY | os.O_DIRECTORY,
+            )
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+
+            if now < floor:
+                return False
+
+            if self.clock_floor is not None and floor < self.clock_floor:
+                return False
+
+            self.clock_floor = floor
+            self.nonces = {
+                nonce: at for nonce, at in nonces.items()
+                if floor - at <= 2 * rg.CLOCK_SKEW_S
+            }
             self.nonces_created = created
             self.nonces_loaded = True
             return True
@@ -334,20 +368,42 @@ class Signer:
                                  rg.NS_REVIEW_REQUEST)):
             return 403, {"error": "review requests must be signed by the gateway and recent"}
         with self.lock:                                    # check-and-set atomically under ThreadingMixIn
+            if not self.nonces_loaded:
+                return 503, {
+                    "error": "nonce state durability is unverified; "
+                             "the reviewer was not asked"
+                }
+
+            now = self.clock()
             stamp = now.timestamp()
+
+            if self.clock_floor is not None and stamp < self.clock_floor:
+                return 503, {
+                    "error": "clock rollback detected; reviewer was not asked"
+                }
+
+            age = (now - datetime.fromisoformat(asked_at)).total_seconds()
+            if not -rg.CLOCK_SKEW_S <= age <= rg.CLOCK_SKEW_S:
+                return 403, {"error": "review request is no longer recent"}
+
             if self.nonces_created is not None and stamp - self.nonces_created <= rg.SIGNER_NOT_READY_MAX_S:
                 return 503, {"error": "the nonce store is new: requests a previous signer may have accepted are "
                                       "still fresh; retry later", "reason": rg.SIGNER_NOT_READY, "retry_after_s": int(
                                           rg.SIGNER_NOT_READY_MAX_S - (stamp - self.nonces_created)) + 1}
-            for old in [n for n, at in self.nonces.items() if stamp - at > 2 * rg.CLOCK_SKEW_S]:
-                del self.nonces[old]
-            if packet["nonce"] in self.nonces:
+            previous = self.nonces.get(packet["nonce"])
+            if previous is not None and stamp - previous <= 2 * rg.CLOCK_SKEW_S:
                 return 409, {"error": "nonce already used"}
             # Durable before the reviewer is asked. ponytail: append-only, expired lines are skipped on load;
             # compact the store if reviews ever become frequent enough for its size to matter.
             if self.nonce_store is not None and not self._append({"nonce": packet["nonce"], "at": stamp},
                                                                  self.nonce_store):
                 return 503, {"error": "the nonce could not be recorded durably; the reviewer was not asked"}
+            self.clock_floor = stamp
+            for old in [
+                n for n, at in self.nonces.items()
+                if stamp - at > 2 * rg.CLOCK_SKEW_S
+            ]:
+                del self.nonces[old]
             self.nonces[packet["nonce"]] = stamp
         try:
             result = self.ask(rg.reasoner_request(packet, self.provider, REVIEW_TIMEOUT_S))
@@ -380,9 +436,9 @@ class Signer:
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
         """Persist the audit record before signing: metadata in plaintext (for an approval, its whole answer), any
         other exact answer only sealed to the founder-authorized recipients (the record names their file's sha256). No
-        recipients: an approval is not recorded and so not signed. A failed seal is marked answer_not_sealed: a rejection
-        keeps its verdict, kinds, reason codes and locations and is signed; an invalid answer, never signed, keeps its
-        digest, size and allowlisted verdict and reason codes."""
+        recipients: an approval is not recorded and so not signed. A failed seal is marked answer_not_sealed.
+        A rejection with a failed seal is never signed. Safe metadata, digest and size are retained where possible.
+        Invalid answers remain unsigned."""
         if self.findings_log is None:
             return True
 
@@ -446,23 +502,26 @@ class Signer:
             "model": model,
         }
 
+        seal_failed = False
         if count or (invalid and output is not None):
             try:
                 if recipient is None:
                     raise SealFailed("no recipients")
                 entry["finding_claims_cms"] = seal_answer(output, recipient[0])
             except SealFailed:
-                # Never lose why a release was refused. A rejection keeps its verdict, kinds, reason codes and
-                # locations in plaintext; only the free-text claims are lost. An invalid answer keeps its digest, its
-                # size, and any verdict, kinds and reason codes on the allowlist. No claim text is ever kept in plaintext.
+                # Retain safe failure metadata, never plaintext claims.
+                # A digest identifies the lost answer but cannot replace it.
+                seal_failed = True
                 findings.append("answer_not_sealed")
-                if invalid and output is not None:
+                if output is not None:
                     plain = json.dumps(output).encode()
                     entry["answer_sha256"] = hashlib.sha256(plain).hexdigest()
                     entry["answer_bytes"] = len(plain)
-                    entry["answer_verdict"], entry["answer_reasons"] = _allowlisted(output)
+                    if invalid:
+                        entry["answer_verdict"], entry["answer_reasons"] = _allowlisted(output)
         with self.log_lock:
-            return self._append(entry)
+            recorded = self._append(entry)
+        return recorded and (invalid or not seal_failed)
 
     def _append(self, entry: dict, path: Path | None = None) -> bool:
         fd = self._open_log(path)
@@ -505,10 +564,15 @@ class Signer:
             return False
 
         payload = bytearray(
-            (json.dumps({"created": self.nonces_created}) + "\n").encode()
+            (json.dumps({
+                "created": self.nonces_created,
+                "clock_floor": entry["at"],
+            }) + "\n").encode()
         )
 
         for nonce, at in self.nonces.items():
+            if entry["at"] - at > 2 * rg.CLOCK_SKEW_S:
+                continue
             payload.extend(
                 (json.dumps({"nonce": nonce, "at": at}, sort_keys=True)
                  + "\n").encode()
@@ -529,12 +593,16 @@ class Signer:
             finally:
                 os.close(fd)
 
+            # Until replacement and directory fsync succeed,
+            # the cached nonce index must not authorize reservations.
+            self.nonces_loaded = False
             os.replace(temp, self.nonce_store)
             dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(dfd)
             finally:
                 os.close(dfd)
+            self.nonces_loaded = True
             return True
         finally:
             try:

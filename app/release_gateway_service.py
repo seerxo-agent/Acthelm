@@ -58,9 +58,31 @@ def _git(cfg: Config, *args: str) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def _fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _durable_mkdir(path: Path) -> None:
+    """Persist the directory hierarchy, including interrupted creations."""
+    if path.parent != path:
+        _durable_mkdir(path.parent)
+
+    if not path.is_dir():
+        path.mkdir(exist_ok=True)
+
+    _fsync_directory(path)
+
+    if path.parent != path:
+        _fsync_directory(path.parent)
+
+
 def _write_json(path: Path, obj) -> None:
     """Durable: the file and its directory are fsynced, so a counted attempt or a decision survives a crash."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _durable_mkdir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}")
     with open(tmp, "w") as f:
         f.write(json.dumps(obj, sort_keys=True, indent=1))
@@ -85,6 +107,98 @@ def _read_state(path: Path) -> dict:
     if not isinstance(state, dict) or not all(isinstance(state.get(k, {}), dict)
                                               for k in ("attempts", "done", "rejected_on", "signer_not_ready")):
         raise rg.Refused("gateway state is malformed; the founder must restore it")
+    version = state.get("state_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise rg.Refused("unsupported gateway state version")
+
+    attempts = state.get("attempts", {})
+    done = state.get("done", {})
+    rejected = state.get("rejected_on", {})
+
+    if any(
+        type(value) is not int or value < 0
+        for mapping in (attempts, rejected)
+        for value in mapping.values()
+    ):
+        raise rg.Refused("malformed gateway counters")
+
+    if version == 1 and any(
+        count > 0 and sha not in done
+        for sha, count in attempts.items()
+    ):
+        raise rg.Refused(
+            "legacy state has unresolved attempts; "
+            "founder reconciliation required"
+        )
+
+    if "in_flight" in state:
+        pending = state["in_flight"]
+        if (
+            not isinstance(pending, dict)
+            or set(pending) != {"sha", "parent", "nonce"}
+            or not all(
+                isinstance(pending[k], str)
+                and len(pending[k]) == size
+                and all(c in "0123456789abcdef" for c in pending[k])
+                for k, size in (
+                    ("sha", 40),
+                    ("parent", 40),
+                    ("nonce", 32),
+                )
+            )
+            or pending["sha"] in state.get("done", {})
+        ):
+            raise rg.Refused(
+                "gateway in-flight review state is malformed; "
+                "the founder must restore it"
+            )
+    publications = [
+        sha for sha, outcome in done.items()
+        if outcome == "PUBLICATION_PENDING"
+    ]
+    publication = state.get("publication")
+
+    if publications or "publication" in state:
+        fields = {
+            "sha", "parent_sha", "sequence", "name",
+            "kind", "payload_sha256", "signature_sha256",
+        }
+
+        def valid_hex(value, size):
+            return (
+                isinstance(value, str)
+                and len(value) == size
+                and all(c in "0123456789abcdef" for c in value)
+            )
+
+        if (
+            not isinstance(publication, dict)
+            or set(publication) != fields
+            or publications != [publication["sha"]]
+            or "in_flight" in state
+            or not valid_hex(publication["sha"], 40)
+            or not valid_hex(publication["parent_sha"], 40)
+            or type(publication["sequence"]) is not int
+            or publication["sequence"] <= 0
+            or publication["name"] != (
+                f"{publication['sequence']:06d}-{publication['sha']}"
+            )
+            or publication["kind"] not in ("founder", "gateway")
+            or not valid_hex(publication["payload_sha256"], 64)
+            or (
+                publication["kind"] == "gateway"
+                and not valid_hex(publication["signature_sha256"], 64)
+            )
+            or (
+                publication["kind"] == "founder"
+                and publication["signature_sha256"] is not None
+            )
+        ):
+            raise rg.Refused(
+                "publication metadata is malformed; "
+                "founder reconciliation required"
+            )
+
     return state
 
 
@@ -238,11 +352,40 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
     if (cfg.repository, cfg.branch) != (policy["repository"], policy["branch"]):
         raise rg.Refused("gateway config and policy name different repositories or branches")
     state = _read_state(cfg.state)
+    if state.get("state_version") != 2:
+        state = {**state, "state_version": 2}
+        _write_json(cfg.state, state)
+
+    # An interrupted review may already have reached the model.
+    # Recover before selecting another candidate.
+    pending = state.get("in_flight")
+    if pending is not None:
+        base = pending["parent"]
+        state = {
+            **state,
+            "rejected_on": {
+                **state.get("rejected_on", {}),
+                base: state.get("rejected_on", {}).get(base, 0) + 1,
+            },
+        }
+        return _decide(
+            cfg, state, pending["sha"], "REVIEW_UNKNOWN",
+            "interrupted review; founder reconciliation required",
+            now,
+        )
 
     def record(outcome: str, **extra) -> dict:
         entry = {"outcome": outcome, "at": now.isoformat(), **extra}
         _write_json(cfg.state, {**state, "last": entry})
         return entry
+
+    # Publication may have completed before the process stopped.
+    # Never infer success or retry the model from an ambiguous state.
+    if "PUBLICATION_PENDING" in state.get("done", {}).values():
+        return record(
+            "WAITING",
+            reason="release publication requires founder reconciliation",
+        )
 
     if ledger.get("pending"):
         return record("WAITING", reason="host has an unreconciled pending release")
@@ -323,9 +466,21 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
     passed = isinstance(result, dict) and result.get("passed") is True
     if not passed:
         return _decide(cfg, state, sha, "CHECKS_FAILED", str((result or {}).get("summary", ""))[:200], now)
+    # Persist the review boundary before contacting the signer.
+    state = {
+        **state,
+        "in_flight": {
+            "sha": sha,
+            "parent": parent,
+            "nonce": nonce,
+        },
+    }
+    _write_json(cfg.state, state)
     try:
         answer = review(packet)
     except SignerNotReady as error:
+        state = dict(state)
+        state.pop("in_flight", None)
         # The signer refused before its nonce store could accept anything, so the reviewer was not asked. Uncounted
         # only while this commit's first such refusal is at most the signer's whole window ago (bounded, never
         # extended by later refusals); past it, and for any other refusal, the attempt counts as usual.
@@ -341,6 +496,8 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
                  "signer_not_ready": {**state.get("signer_not_ready", {}), sha: first}}
         return record("WAITING", sha=sha, reason=f"reviewer not asked: {error}")
     except ReviewNotAsked as error:
+        state = dict(state)
+        state.pop("in_flight", None)
         return _infra(cfg, state, sha, attempts, f"reviewer not asked: {error}", now)
     except Exception as error:   # the model may have answered: never buy a fresh roll, count it as a rejection
         answer = None
@@ -366,12 +523,27 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
             "migration_to": ""}
     if risk != "low" or migration or not policy["auto_release"] or reviewer_already_rejected or ledger.get("chain_base"):
         draft = {**base, "approver": "founder", "evidence": evidence}
-        _write_json(cfg.founder_queue / f"{base['sequence']:06d}-{sha}.json", draft)
         why = ("the first release after a rebase" if ledger.get("chain_base") else
                "automatic release is off" if not policy["auto_release"] else
                "the reviewer rejected an earlier candidate on this release base" if reviewer_already_rejected
                else "high-risk change")
-        return _decide(cfg, state, sha, "FOUNDER_REQUIRED", why, now, queued=True)
+        publication = _publication_metadata(
+            base, "founder", rg.canonical(draft)
+        )
+        _decide(
+            cfg, {**state, "publication": publication},
+            sha, "PUBLICATION_PENDING",
+            "founder draft publication pending; reconciliation required",
+            now,
+        )
+        _write_json(
+            cfg.founder_queue / f"{base['sequence']:06d}-{sha}.json",
+            draft,
+        )
+        return _decide(
+            cfg, _read_state(cfg.state), sha,
+            "FOUNDER_REQUIRED", why, now, queued=True,
+        )
     manifest = {**base, "approver": "gateway", "evidence": evidence}
     try:
         rg.gateway_approve(manifest, policy, now=now, diff=diff)
@@ -380,12 +552,51 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
     raw = rg.canonical(manifest)
     signature = rg.sign(raw, cfg.gateway_key, rg.NS_RELEASE)
     name = f"{base['sequence']:06d}-{sha}"
-    cfg.outbox.mkdir(parents=True, exist_ok=True)
-    (cfg.outbox / f".{name}.sig").write_text(signature)
-    (cfg.outbox / f".{name}.json").write_bytes(raw)
-    os.replace(cfg.outbox / f".{name}.sig", cfg.outbox / f"{name}.sig")
-    os.replace(cfg.outbox / f".{name}.json", cfg.outbox / f"{name}.json")   # the host picks up .json last
-    return _decide(cfg, state, sha, "SIGNED", name, now)
+    _durable_mkdir(cfg.outbox)
+    sig_tmp = cfg.outbox / f".{name}.sig"
+    json_tmp = cfg.outbox / f".{name}.json"
+
+    for path, data in (
+        (sig_tmp, signature.encode()),
+        (json_tmp, raw),
+    ):
+        with open(path, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+
+    # Finalize the review before exposing any release manifest.
+    # Publication failure requires founder intervention, not another review.
+    publication = _publication_metadata(
+        base, "gateway", raw, signature.encode()
+    )
+    _decide(
+        cfg, {**state, "publication": publication},
+        sha, "PUBLICATION_PENDING",
+        name, now,
+    )
+
+    os.replace(sig_tmp, cfg.outbox / f"{name}.sig")
+
+    # Persist the signature directory entry before exposing
+    # the manifest that the host consumes.
+    dfd = os.open(cfg.outbox, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+    os.replace(json_tmp, cfg.outbox / f"{name}.json")
+
+    dfd = os.open(cfg.outbox, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+    return _decide(
+        cfg, _read_state(cfg.state), sha, "SIGNED", name, now
+    )
 
 
 def production_identity(cfg: Config, last_sha: str, now: datetime) -> str | None:
@@ -405,10 +616,37 @@ def production_identity(cfg: Config, last_sha: str, now: datetime) -> str | None
     return None
 
 
+def _publication_metadata(base, kind, payload, signature=None):
+    import hashlib
+
+    return {
+        "sha": base["sha"],
+        "parent_sha": base["parent_sha"],
+        "sequence": base["sequence"],
+        "name": f"{base['sequence']:06d}-{base['sha']}",
+        "kind": kind,
+        "payload_sha256": hashlib.sha256(payload).hexdigest(),
+        "signature_sha256": (
+            hashlib.sha256(signature).hexdigest()
+            if signature is not None else None
+        ),
+    }
+
+
 def _decide(cfg, state, sha, outcome, detail, now, **extra) -> dict:
     """A final decision for this commit: recorded, never re-run (no repeated checks or model calls)."""
     entry = {"outcome": outcome, "sha": sha, "detail": detail, "at": now.isoformat(), **extra}
-    _write_json(cfg.state, {**state, "last": entry, "done": {**state.get("done", {}), sha: outcome}})
+    final_state = {
+        **state,
+        "last": entry,
+        "done": {**state.get("done", {}), sha: outcome},
+    }
+    final_state.pop("in_flight", None)
+
+    if outcome in ("SIGNED", "FOUNDER_REQUIRED"):
+        final_state.pop("publication", None)
+
+    _write_json(cfg.state, final_state)
     return entry
 
 

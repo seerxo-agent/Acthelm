@@ -141,9 +141,12 @@ Patched alternatives, checked on 2026-12-14:
   tracker marks 16 no-dsa and CVE-2026-9538 postponed; fixes
   exist only in unstable.
 - python:3.12-slim: this image now uses the current digest, with
-  Python 3.12.16. That fixes CVE 2026-12345 (gh-157579), a cleanup
-  race in tempfile.TemporaryDirectory, which rg.sign and rg.verify
-  use on every request; the previous base had 3.12.15. It does not
+  Python 3.12.16. The published CVE-2026-12345 record lists
+  CPython versions before 3.12.15 as affected and notes residual
+  platform-specific limitations. The previous base had 3.12.15;
+  this upgrade is not evidence of a newly introduced CVE fix.
+  The signer uses tempfile.TemporaryDirectory through rg.sign
+  and rg.verify. It does not
   change the CRITICAL and HIGH set: the openssh findings come from
   the signer's own openssh-client.
 - trixie-backports openssh 10.6p2 is fixed upstream for the six
@@ -397,3 +400,60 @@ earlier release commits:
 - Encrypted retention keeps claims: see
   REVIEW_PROTOCOL_V2_TRANSITION.md, Logging.
 - This evidence is not an independent release approval.
+
+
+## Supplemental dependency assessment — 2026-12-17
+
+This assessment concerns the historical native image built
+from 730e6820646617a3b9e75ac017f9ed727bba831a.
+
+Image ID:
+sha256:e9662acbc73286ce031da6bc49636e211d057349b99ec09c46fccad0ffa3cb0e
+
+Vulnerability report SHA-256:
+f5623f9acd6192e0d8d80c6c2b96bc2c2ee76c12a875e1260a8c8fd3ff18d27a
+
+Trivy 0.77.0 reported 275 findings:
+1 CRITICAL, 54 HIGH, 78 MEDIUM, 94 LOW and 48 UNKNOWN.
+
+The 55 CRITICAL/HIGH rows represent 19 unique CVEs.
+None of these rows lists a fixed package version.
+
+Two additional HIGH CVEs require supplemental assessment:
+
+- CVE-2026-91094: dpkg 1.22.22. Debian trixie remains
+  affected. Debian records a minor issue and a planned
+  point update. Version 1.23.12 resolves it in forky and sid.
+  The inspected image lacks dpkg-source, and no source
+  package extraction was identified in the signer paths.
+
+- CVE-2026-119586: libsqlite3-0 3.46.1-7+deb13u2.
+  Debian trixie remains affected. Debian records a minor
+  issue. Version 3.55.0-1 resolves it in sid.
+  The inspected image lacks the sqlite3 CLI.
+  Python sqlite3 is available but was not loaded during
+  signer import. No CLI recovery path was identified.
+
+The published CVE-2026-12345 record lists CPython versions
+before 3.12.15 as affected, with platform caveats.
+
+The inspected image reports Python 3.12.16, Linux,
+shutil.rmtree.avoids_symlink_attacks=True, and no os.chflags.
+
+Sources:
+- https://cveawg.mitre.org/api/cve/CVE-2026-12345
+- https://security-tracker.debian.org/tracker/CVE-2026-91094
+- https://security-tracker.debian.org/tracker/CVE-2026-119586
+
+These observations support a preliminary exposure assessment.
+They do not establish universal unreachability or authorize
+acceptance of any vulnerability.
+
+No package upgrade or distribution change is proposed solely
+on the basis of this historical assessment.
+
+The final candidate requires a fresh native build, complete
+unsuppressed vulnerability scan, runtime exposure assessment,
+and an image-bound founder risk decision.
+
+This historical image is not the final release candidate.

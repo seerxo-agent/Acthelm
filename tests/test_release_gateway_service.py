@@ -367,28 +367,88 @@ def test_a_docs_only_tip_on_top_of_unreleased_backend_changes_is_judged_on_the_w
 
 
 @pytest.mark.parametrize("where", ["sign", "outbox", "founder_queue"])
-def test_a_failure_after_the_review_is_bounded_and_never_reruns_the_model_unboundedly(w, monkeypatch, where):
-    # Anything that fails after checks and review (signing, the outbox or founder-queue write) must count as an
-    # attempt that was recorded BEFORE the model was asked, so it is bounded by MAX_ATTEMPTS.
-    files = {"docs/HANDOFF.md": "new\n"} if where != "founder_queue" else {"app/main.py": "x = 2\n"}
+def test_a_failure_after_review_never_repeats_the_model(
+    w, monkeypatch, where
+):
+    files = (
+        {"docs/HANDOFF.md": "new\\n"}
+        if where != "founder_queue"
+        else {"app/main.py": "x = 2\\n"}
+    )
     w.commit("change", **files)
     w.push()
+
     if where == "sign":
         real = rg.sign
-        monkeypatch.setattr(svc.rg, "sign", lambda data, key, ns: (_ for _ in ()).throw(OSError("hsm gone"))
-                            if ns == rg.NS_RELEASE else real(data, key, ns))
+
+        def fail_sign(data, key, ns):
+            if ns == rg.NS_RELEASE:
+                raise OSError("hsm gone")
+            return real(data, key, ns)
+
+        monkeypatch.setattr(svc.rg, "sign", fail_sign)
     else:
-        getattr(w.cfg, where).parent.mkdir(parents=True, exist_ok=True)
-        getattr(w.cfg, where).write_text("not a directory")
-    outcomes = []
-    for _ in range(svc.MAX_ATTEMPTS + 2):
-        try:
-            outcomes.append(w.tick()["outcome"])
-        except Exception as error:                # an escaping error is acceptable only if it was counted first
-            outcomes.append(type(error).__name__)
-    assert len(w.review_calls) <= svc.MAX_ATTEMPTS, outcomes
-    assert outcomes[-1] == "GIVEN_UP", outcomes
-    assert json.loads(w.cfg.state.read_text())["attempts"]
+        path = getattr(w.cfg, where)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("not a directory")
+
+    with pytest.raises(OSError):
+        w.tick()
+
+    assert len(w.review_calls) == 1
+
+    if where == "founder_queue":
+        assert w.tick()["outcome"] == "WAITING"
+        assert w.tick()["outcome"] == "WAITING"
+        expected = "PUBLICATION_PENDING"
+    else:
+        assert w.tick()["outcome"] == "REVIEW_UNKNOWN"
+        assert w.tick()["outcome"] == "ALREADY_DECIDED"
+        expected = "REVIEW_UNKNOWN"
+
+    state = json.loads(w.cfg.state.read_text())
+    assert expected in state["done"].values()
+    assert "in_flight" not in state
+    assert len(w.review_calls) == 1
+
+
+def test_interrupted_review_is_recovered_without_another_call(w):
+    w.commit("change", **{"docs/HANDOFF.md": "new\\n"})
+    w.push()
+
+    class SimulatedCrash(BaseException):
+        pass
+
+    original_review = w.review
+
+    def interrupted(packet):
+        original_review(packet)
+        raise SimulatedCrash()
+
+    with pytest.raises(SimulatedCrash):
+        svc.tick(
+            w.cfg, now=NOW,
+            checks=w.checks, review=interrupted,
+        )
+
+    state = json.loads(w.cfg.state.read_text())
+    pending = state["in_flight"]
+
+    assert len(w.review_calls) == 1
+    assert pending["sha"] not in state.get("done", {})
+
+    result = w.tick()
+    assert result["outcome"] == "REVIEW_UNKNOWN"
+    assert result["sha"] == pending["sha"]
+
+    state = json.loads(w.cfg.state.read_text())
+    assert "in_flight" not in state
+    assert state["done"][pending["sha"]] == "REVIEW_UNKNOWN"
+    assert state["rejected_on"][pending["parent"]] == 1
+
+    assert w.tick()["outcome"] == "ALREADY_DECIDED"
+    assert len(w.review_calls) == 1
+
 
 
 def test_the_gateway_refuses_a_commit_whose_archive_differs_from_the_reviewed_bytes(w):
@@ -598,3 +658,703 @@ def test_the_startup_wait_stays_bounded_across_gateway_restarts(w):
         assert json.loads(w.cfg.state.read_text())["signer_not_ready"] == first      # never moved forward
     late = NOW + timedelta(seconds=rg.SIGNER_NOT_READY_MAX_S + 1)
     assert svc.tick(w.cfg, now=late, clock=lambda: late, checks=w.checks, review=w.review)["outcome"] == "RETRY_LATER"
+
+
+@pytest.mark.parametrize("where", [
+    "pending_state",
+    "signature_publish",
+    "manifest_publish",
+    "final_state",
+])
+def test_publication_failure_never_repeats_review(
+    w, monkeypatch, where
+):
+    w.commit("change", **{"docs/HANDOFF.md": "new\\n"})
+    w.push()
+
+    real_write = svc._write_json
+    real_replace = svc.os.replace
+
+    def fail_write(path, obj):
+        if path == w.cfg.state:
+            outcome = obj.get("last", {}).get("outcome")
+            if (
+                where == "pending_state"
+                and outcome == "PUBLICATION_PENDING"
+            ) or (
+                where == "final_state"
+                and outcome == "SIGNED"
+            ):
+                raise OSError("injected state failure")
+        return real_write(path, obj)
+
+    def fail_replace(src, dst):
+        dst = Path(dst)
+        if dst.parent == w.cfg.outbox:
+            if (
+                where == "signature_publish"
+                and dst.suffix == ".sig"
+            ) or (
+                where == "manifest_publish"
+                and dst.suffix == ".json"
+            ):
+                raise OSError("injected publication failure")
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_write_json", fail_write)
+        m.setattr(svc.os, "replace", fail_replace)
+
+        with pytest.raises(OSError):
+            w.tick()
+
+    assert len(w.review_calls) == 1
+
+    visible = [
+        path for path in w.cfg.outbox.glob("*.json")
+        if not path.name.startswith(".")
+    ]
+
+    if where == "final_state":
+        assert len(visible) == 1
+        assert visible[0].with_suffix(".sig").is_file()
+    else:
+        assert not visible
+
+    if where == "pending_state":
+        assert w.tick()["outcome"] == "REVIEW_UNKNOWN"
+        assert w.tick()["outcome"] == "ALREADY_DECIDED"
+    else:
+        assert w.tick()["outcome"] == "WAITING"
+        assert w.tick()["outcome"] == "WAITING"
+
+    assert len(w.review_calls) == 1
+
+
+@pytest.mark.parametrize("pending", [
+    None,
+    [],
+    {},
+    {"sha": "invalid", "parent": "b" * 40, "nonce": "c" * 32},
+    {"sha": "a" * 40, "parent": None, "nonce": "c" * 32},
+    {"sha": "a" * 40, "parent": "b" * 40, "nonce": ""},
+    {
+        "sha": "a" * 40,
+        "parent": "b" * 40,
+        "nonce": "c" * 32,
+        "unexpected": True,
+    },
+])
+def test_malformed_in_flight_state_refuses_review(w, pending):
+    w.commit("change", **{"docs/HANDOFF.md": "new\\n"})
+    w.push()
+
+    w.cfg.state.write_text(
+        json.dumps({"in_flight": pending})
+    )
+
+    with pytest.raises(rg.Refused):
+        w.tick()
+
+    assert not w.review_calls
+    assert not w.check_calls
+
+
+def test_in_flight_state_conflicting_with_done_is_refused(w):
+    sha = "a" * 40
+
+    w.cfg.state.write_text(json.dumps({
+        "in_flight": {
+            "sha": sha,
+            "parent": "b" * 40,
+            "nonce": "c" * 32,
+        },
+        "done": {sha: "SIGNED"},
+    }))
+
+    with pytest.raises(rg.Refused):
+        w.tick()
+
+    assert not w.review_calls
+
+
+@pytest.mark.parametrize("stage", ["file", "directory"])
+def test_review_boundary_fsync_failure_never_calls_model(
+    w, monkeypatch, stage
+):
+    import stat
+
+    w.commit("change", **{"docs/HANDOFF.md": "new\\n"})
+    w.push()
+
+    real_write = svc._write_json
+    real_fsync = svc.os.fsync
+    injected = []
+
+    def fail_boundary(path, obj):
+        if path != w.cfg.state or "in_flight" not in obj:
+            return real_write(path, obj)
+
+        def fail_fsync(fd):
+            mode = svc.os.fstat(fd).st_mode
+            matches = (
+                (
+                    stat.S_ISDIR(mode)
+                    and "in_flight" in json.loads(
+                        w.cfg.state.read_text()
+                    )
+                )
+                if stage == "directory"
+                else stat.S_ISREG(mode)
+            )
+            if matches:
+                injected.append(stage)
+                raise OSError("injected boundary fsync failure")
+            return real_fsync(fd)
+
+        with monkeypatch.context() as m:
+            m.setattr(svc.os, "fsync", fail_fsync)
+            return real_write(path, obj)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_write_json", fail_boundary)
+
+        with pytest.raises(OSError):
+            w.tick()
+
+    assert injected == [stage]
+    assert not w.review_calls
+
+    if stage == "directory":
+        state = json.loads(w.cfg.state.read_text())
+        assert "in_flight" in state
+        assert w.tick()["outcome"] == "REVIEW_UNKNOWN"
+        assert w.tick()["outcome"] == "ALREADY_DECIDED"
+        assert not w.review_calls
+
+
+def test_legacy_unresolved_attempts_block_migration(w):
+    sha = "a" * 40
+    original = json.dumps({
+        "attempts": {sha: 1},
+        "done": {},
+    })
+
+    w.cfg.state.write_text(original)
+
+    with pytest.raises(rg.Refused, match="unresolved attempts"):
+        w.tick()
+
+    assert w.cfg.state.read_text() == original
+    assert not w.review_calls
+    assert not w.check_calls
+
+
+def test_legacy_completed_decisions_survive_migration(w):
+    sha = "a" * 40
+    base = "b" * 40
+
+    original = {
+        "attempts": {sha: 1},
+        "done": {sha: "REVIEW_REFUSED"},
+        "rejected_on": {base: 1},
+    }
+
+    w.cfg.state.write_text(json.dumps(original))
+
+    w.tick()
+
+    state = json.loads(w.cfg.state.read_text())
+
+    assert state["state_version"] == 2
+
+    for key, value in original.items():
+        assert state[key] == value
+
+    assert not w.review_calls
+
+
+@pytest.mark.parametrize("version", [0, 3, True, "2", None])
+def test_unsupported_gateway_state_version_is_refused(w, version):
+    original = json.dumps({"state_version": version})
+    w.cfg.state.write_text(original)
+
+    with pytest.raises(rg.Refused, match="state version"):
+        w.tick()
+
+    assert w.cfg.state.read_text() == original
+    assert not w.review_calls
+    assert not w.check_calls
+
+
+@pytest.mark.parametrize("field", ["attempts", "rejected_on"])
+@pytest.mark.parametrize("value", [-1, True, "1", None])
+def test_invalid_gateway_state_counters_are_refused(
+    w, field, value
+):
+    original = json.dumps({
+        "state_version": 2,
+        field: {"a" * 40: value},
+    })
+
+    w.cfg.state.write_text(original)
+
+    with pytest.raises(rg.Refused, match="malformed gateway counters"):
+        w.tick()
+
+    assert w.cfg.state.read_text() == original
+    assert not w.review_calls
+    assert not w.check_calls
+
+
+@pytest.mark.parametrize("field,value", [
+    ("sha", "invalid"),
+    ("parent_sha", "invalid"),
+    ("sequence", 0),
+    ("sequence", True),
+    ("sequence", -1),
+    ("name", "../unexpected"),
+    ("kind", "unknown"),
+    ("payload_sha256", "invalid"),
+    ("signature_sha256", None),
+])
+def test_publication_invalid_metadata_is_refused(
+    w, field, value
+):
+    sha = "a" * 40
+
+    publication = {
+        "sha": sha,
+        "parent_sha": "b" * 40,
+        "sequence": 16,
+        "name": f"000016-{sha}",
+        "kind": "gateway",
+        "payload_sha256": "c" * 64,
+        "signature_sha256": "d" * 64,
+    }
+
+    publication[field] = value
+
+    svc._write_json(w.cfg.state, {
+        "state_version": 2,
+        "done": {sha: "PUBLICATION_PENDING"},
+        "publication": publication,
+    })
+
+    before = w.cfg.state.read_bytes()
+
+    with pytest.raises(svc.rg.Refused):
+        svc._read_state(w.cfg.state)
+
+    assert w.cfg.state.read_bytes() == before
+    assert not w.review_calls
+
+
+@pytest.mark.parametrize("kind", ["gateway", "founder"])
+def test_publication_metadata_survives_waiting(w, kind):
+    sha = "a" * 40
+
+    publication = {
+        "sha": sha,
+        "parent_sha": "b" * 40,
+        "sequence": 16,
+        "name": f"000016-{sha}",
+        "kind": kind,
+        "payload_sha256": "c" * 64,
+        "signature_sha256": (
+            "d" * 64 if kind == "gateway" else None
+        ),
+    }
+
+    svc._write_json(w.cfg.state, {
+        "state_version": 2,
+        "done": {sha: "PUBLICATION_PENDING"},
+        "publication": publication,
+    })
+
+    for _ in range(3):
+        assert w.tick()["outcome"] == "WAITING"
+
+        state = svc._read_state(w.cfg.state)
+
+        assert state["publication"] == publication
+        assert state["done"][sha] == "PUBLICATION_PENDING"
+
+    assert not w.review_calls
+    assert not w.check_calls
+
+
+def test_publication_missing_metadata_is_refused(w):
+    svc._write_json(w.cfg.state, {
+        "state_version": 2,
+        "done": {
+            "a" * 40: "PUBLICATION_PENDING",
+        },
+    })
+
+    with pytest.raises(svc.rg.Refused):
+        svc._read_state(w.cfg.state)
+
+    assert not w.review_calls
+
+
+def test_publication_hashes_match_gateway_artifacts(
+    w, monkeypatch
+):
+    import hashlib
+
+    w.commit("change", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+
+    real_write = svc._write_json
+
+    def fail_final_state(path, obj):
+        if (
+            path == w.cfg.state
+            and obj.get("last", {}).get("outcome") == "SIGNED"
+        ):
+            raise OSError("injected final state failure")
+
+        return real_write(path, obj)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_write_json", fail_final_state)
+
+        with pytest.raises(OSError):
+            w.tick()
+
+    state = svc._read_state(w.cfg.state)
+    publication = state["publication"]
+
+    assert publication["kind"] == "gateway"
+    assert state["done"][publication["sha"]] == "PUBLICATION_PENDING"
+
+    name = publication["name"]
+
+    manifest = w.cfg.outbox / f"{name}.json"
+    signature = w.cfg.outbox / f"{name}.sig"
+
+    assert manifest.is_file()
+    assert signature.is_file()
+
+    raw = manifest.read_bytes()
+    signed = signature.read_bytes()
+
+    assert hashlib.sha256(raw).hexdigest() == (
+        publication["payload_sha256"]
+    )
+
+    assert hashlib.sha256(signed).hexdigest() == (
+        publication["signature_sha256"]
+    )
+
+    payload = json.loads(raw)
+
+    for field in ("sha", "parent_sha", "sequence"):
+        assert payload[field] == publication[field]
+
+    assert w.tick()["outcome"] == "WAITING"
+    assert svc._read_state(w.cfg.state)["publication"] == publication
+    assert len(w.review_calls) == 1
+
+
+@pytest.mark.parametrize("boundary", [1, 2])
+def test_publication_signature_directory_failure_blocks_manifest(
+    w, monkeypatch, boundary
+):
+    import os
+
+    w.commit("change", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+
+    real_fsync = svc.os.fsync
+    failures = []
+
+    def fail_signature_directory(fd):
+        st = os.fstat(fd)
+
+        try:
+            target = w.cfg.outbox.stat()
+        except FileNotFoundError:
+            return real_fsync(fd)
+
+        if (
+            st.st_dev == target.st_dev
+            and st.st_ino == target.st_ino
+            and any(
+                not path.name.startswith(".")
+                for path in w.cfg.outbox.glob("*.sig")
+            )
+        ):
+            failures.append(True)
+            if len(failures) == boundary:
+                raise OSError("injected outbox directory fsync failure")
+
+        return real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc.os, "fsync", fail_signature_directory)
+
+        with pytest.raises(
+            OSError,
+            match="injected outbox directory fsync failure",
+        ):
+            w.tick()
+
+    assert len(failures) == boundary
+
+    state = svc._read_state(w.cfg.state)
+    publication = state["publication"]
+    name = publication["name"]
+
+    assert publication["kind"] == "gateway"
+    assert (w.cfg.outbox / f"{name}.sig").is_file()
+    manifest = w.cfg.outbox / f"{name}.json"
+
+    assert manifest.exists() == (boundary == 2)
+
+    if boundary == 2:
+        import hashlib
+        assert hashlib.sha256(manifest.read_bytes()).hexdigest() == (
+            publication["payload_sha256"]
+        )
+
+    assert state["done"][publication["sha"]] == "PUBLICATION_PENDING"
+
+    for _ in range(2):
+        assert w.tick()["outcome"] == "WAITING"
+        assert svc._read_state(w.cfg.state)["publication"] == publication
+
+    assert len(w.review_calls) == 1
+
+
+def test_publication_founder_draft_hash_and_recovery(
+    w, monkeypatch
+):
+    import hashlib
+
+    w.commit("change", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+
+    real_write = svc._write_json
+
+    captured = []
+
+    def fail_founder_final(path, obj):
+        if path.parent == w.cfg.founder_queue:
+            captured.append(obj)
+            return real_write(path, obj)
+
+        if (
+            path == w.cfg.state
+            and obj.get("last", {}).get("outcome")
+            == "FOUNDER_REQUIRED"
+        ):
+            raise OSError("injected founder final state failure")
+
+        return real_write(path, obj)
+
+    # Exercise the founder path through an earlier rejection
+    # on the same release base.
+    ledger = json.loads(w.cfg.ledger.read_text())
+    parent = svc.rg.chain_parent(ledger)
+
+    svc._write_json(w.cfg.state, {
+        "state_version": 2,
+        "rejected_on": {parent: 1},
+    })
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_write_json", fail_founder_final)
+
+        with pytest.raises(
+            OSError,
+            match="injected founder final state failure",
+        ):
+            w.tick()
+
+    state = svc._read_state(w.cfg.state)
+    publication = state["publication"]
+
+    assert publication["kind"] == "founder"
+    assert publication["signature_sha256"] is None
+    assert len(captured) == 1
+
+    draft = w.cfg.founder_queue / (
+        publication["name"] + ".json"
+    )
+
+    assert draft.is_file()
+
+    payload = json.loads(draft.read_text())
+
+    assert payload == captured[0]
+    assert payload["approver"] == "founder"
+
+    assert hashlib.sha256(
+        svc.rg.canonical(payload)
+    ).hexdigest() == publication["payload_sha256"]
+
+    for field in ("sha", "parent_sha", "sequence"):
+        assert payload[field] == publication[field]
+
+    assert state["done"][publication["sha"]] == (
+        "PUBLICATION_PENDING"
+    )
+
+    for _ in range(2):
+        assert w.tick()["outcome"] == "WAITING"
+        assert svc._read_state(
+            w.cfg.state
+        )["publication"] == publication
+
+    assert len(w.review_calls) == 1
+
+
+def test_durable_mkdir_persists_nested_directories(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "first" / "second"
+    calls = []
+    real_sync = svc._fsync_directory
+
+    def observe(path):
+        assert path.is_dir()
+        calls.append(path)
+        return real_sync(path)
+
+    monkeypatch.setattr(svc, "_fsync_directory", observe)
+
+    svc._durable_mkdir(target)
+
+    assert target.is_dir()
+    assert target.parent in calls
+    assert target in calls
+    assert tmp_path in calls
+    assert calls[-2:] == [target, target.parent]
+
+
+@pytest.mark.parametrize("boundary", ["directory", "parent"])
+def test_durable_mkdir_fsync_failure_prevents_json_publication(
+    tmp_path, monkeypatch, boundary
+):
+    target = tmp_path / "new-directory"
+    payload = target / "state.json"
+    real_sync = svc._fsync_directory
+    injected = []
+
+    def fail_sync(path):
+        expected = (
+            target if boundary == "directory"
+            else target.parent
+        )
+
+        if target.exists() and path == expected:
+            injected.append(path)
+            raise OSError("injected directory creation fsync failure")
+
+        return real_sync(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_fsync_directory", fail_sync)
+
+        with pytest.raises(
+            OSError,
+            match="injected directory creation fsync failure",
+        ):
+            svc._write_json(payload, {"value": 1})
+
+    assert len(injected) == 1
+    assert not payload.exists()
+
+    svc._write_json(payload, {"value": 1})
+
+    assert json.loads(payload.read_text()) == {"value": 1}
+
+
+def test_outbox_creation_fsync_failure_never_repeats_review(
+    w, monkeypatch
+):
+    w.commit("change", **{"docs/HANDOFF.md": "new\\n"})
+    w.push()
+
+    real_sync = svc._fsync_directory
+    injected = []
+
+    def fail_sync(path):
+        if path == w.cfg.outbox:
+            injected.append(path)
+            raise OSError("injected outbox creation fsync failure")
+
+        return real_sync(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_fsync_directory", fail_sync)
+
+        with pytest.raises(
+            OSError,
+            match="injected outbox creation fsync failure",
+        ):
+            w.tick()
+
+    assert len(injected) == 1
+    assert len(w.review_calls) == 1
+    assert not list(w.cfg.outbox.glob("*.json"))
+    assert not list(w.cfg.outbox.glob("*.sig"))
+
+    state = svc._read_state(w.cfg.state)
+    assert "in_flight" in state
+
+    assert w.tick()["outcome"] == "REVIEW_UNKNOWN"
+    assert w.tick()["outcome"] == "ALREADY_DECIDED"
+    assert len(w.review_calls) == 1
+
+
+@pytest.mark.parametrize("boundary", ["ancestor", "ancestor_parent"])
+def test_nested_directory_retry_persists_ancestors(
+    tmp_path, monkeypatch, boundary
+):
+    ancestor = tmp_path / "first"
+    target = ancestor / "second"
+    payload = target / "state.json"
+
+    real_sync = svc._fsync_directory
+    injected = []
+    observed = []
+
+    expected = (
+        ancestor if boundary == "ancestor"
+        else ancestor.parent
+    )
+
+    def fail_sync(path):
+        if ancestor.exists() and path == expected:
+            injected.append(path)
+            raise OSError("injected ancestor fsync failure")
+        return real_sync(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_fsync_directory", fail_sync)
+
+        with pytest.raises(
+            OSError, match="injected ancestor fsync failure"
+        ):
+            svc._write_json(payload, {"value": 1})
+
+    assert len(injected) == 1
+    assert ancestor.is_dir()
+    assert not payload.exists()
+
+    def observe(path):
+        observed.append(path)
+        return real_sync(path)
+
+    monkeypatch.setattr(svc, "_fsync_directory", observe)
+
+    svc._write_json(payload, {"value": 1})
+
+    assert json.loads(payload.read_text()) == {"value": 1}
+    assert ancestor.parent in observed
+    assert ancestor in observed
+    assert target in observed
+    assert observed.index(ancestor) < observed.index(target)

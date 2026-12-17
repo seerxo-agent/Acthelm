@@ -797,7 +797,7 @@ def test_bad_recipients_stop_before_the_model(k, tmp_path, kind):
     assert not log.exists() or log.read_text() == ""
 
 
-def test_a_failed_seal_keeps_the_rejections_reasons_and_signs_it(k, tmp_path, monkeypatch):
+def test_a_failed_seal_keeps_safe_metadata_but_never_signs(k, tmp_path, monkeypatch):
     log = tmp_path / "findings.jsonl"
     real, seals = rs.subprocess.run, []
 
@@ -809,11 +809,17 @@ def test_a_failed_seal_keeps_the_rejections_reasons_and_signs_it(k, tmp_path, mo
         return real(argv, *a, **kw)
     monkeypatch.setattr(rs.subprocess, "run", broken)
     status, answer = signer(k, Reasoner(verdict="REJECT"), findings_log=str(log)).handle(request(k))
-    assert status == 200 and answer["attestation"]["verdict"] == "REJECT" and len(seals) == 2
-    entry = json.loads(log.read_text())                  # why the release was refused survives; claim text does not
+    assert status == 502 and len(seals) == 2
+    assert "attestation" not in answer and "signature" not in answer
+    entry = json.loads(log.read_text())  # incomplete audit record, never a signed verdict
     assert entry["verdict"] == "REJECT" and entry["finding_claims_cms"] is None
     assert entry["findings"][-1] == "answer_not_sealed" and entry["finding_reasons"] and entry["finding_locations"]
     assert "line 1" not in log.read_text()
+    assert "line 1" not in json.dumps(answer)
+    expected = {"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": [finding()]}
+    plain = json.dumps(expected).encode()
+    assert entry["answer_sha256"] == hashlib.sha256(plain).hexdigest()
+    assert entry["answer_bytes"] == len(plain)
     for out in (b"", b"line 1 adds x without a check", b'-----BEGIN CMS-----\n["line 1 adds x without a check"]'):
         monkeypatch.setattr(rs.subprocess, "run", lambda argv, *a, o=out, **kw: (
             subprocess.CompletedProcess(argv, 0, o, b"") if argv[:3] == [OPENSSL, "cms", "-encrypt"]
@@ -832,10 +838,20 @@ def test_a_recipient_replaced_after_startup_is_refused_at_record_time(k, tmp_pat
     status, answer = s.handle(request(k))
     if verdict == "APPROVE":                             # never an approval without its audit recipient
         assert status == 502 and "signature" not in answer and (not log.exists() or log.read_text() == "")
-    else:                                                # a refusal still refuses, and keeps why
-        assert status == 200 and answer["attestation"]["verdict"] == "REJECT"
+    else:  # incomplete audit evidence cannot authorize a signature
+        assert status == 502
+        assert "attestation" not in answer and "signature" not in answer
         entry = json.loads(log.read_text())
-        assert entry["findings"][-1] == "answer_not_sealed" and entry["audit_recipient_sha256"] is None
+        assert entry["verdict"] == "REJECT"
+        assert entry["finding_claims_cms"] is None
+        assert entry["findings"][-1] == "answer_not_sealed"
+        assert entry["audit_recipient_sha256"] is None
+        expected = {"verdict": "REJECT", "fingerprint": packet()["fingerprint"], "findings": [finding()]}
+        plain = json.dumps(expected).encode()
+        assert entry["answer_sha256"] == hashlib.sha256(plain).hexdigest()
+        assert entry["answer_bytes"] == len(plain)
+        assert finding()["claim"] not in log.read_text()
+        assert finding()["claim"] not in json.dumps(answer)
 
 
 def test_an_unsealed_invalid_answer_keeps_its_digest_and_allowlisted_reasons(k, tmp_path, monkeypatch):
@@ -965,7 +981,8 @@ def test_an_answer_run_with_another_model_or_effort_is_never_signed(k, tmp_path,
     assert status == 502 and "attestation" not in answer
 
 
-def test_a_failed_write_leaves_no_partial_line_and_signs_nothing(k, tmp_path, monkeypatch):
+@pytest.mark.parametrize("verdict", ["APPROVE", "REJECT"])
+def test_a_failed_write_leaves_no_partial_line_and_signs_nothing(k, tmp_path, monkeypatch, verdict):
     log = tmp_path / "findings.jsonl"
     assert signer(k, Reasoner(), findings_log=str(log)).handle(request(k))[0] == 200
     before = log.read_bytes()
@@ -982,11 +999,41 @@ def test_a_failed_write_leaves_no_partial_line_and_signs_nothing(k, tmp_path, mo
             return real_write(fd, data[: len(data) // 2])
         raise OSError(28, "No space left on device")
     monkeypatch.setattr(rs.os, "write", short_then_enospc)
-    status, answer = signer(k, Reasoner(), findings_log=str(log)).handle(request(k, packet(nonce="cd" * 16)))
+    status, answer = signer(k, Reasoner(verdict=verdict), findings_log=str(log)).handle(request(k, packet(nonce="cd" * 16)))
     monkeypatch.setattr(rs.os, "write", real_write)
     assert status == 502 and "attestation" not in answer and log.read_bytes() == before
+    assert "signature" not in answer
     assert signer(k, Reasoner(), findings_log=str(log)).handle(request(k, packet(nonce="ef" * 16)))[0] == 200
     assert all(json.loads(line) for line in log.read_text().splitlines())   # every line is a whole record
+
+
+@pytest.mark.parametrize("verdict", ["APPROVE", "REJECT"])
+def test_a_failed_audit_fsync_signs_nothing(k, tmp_path, monkeypatch, verdict):
+    log = tmp_path / "findings.jsonl"
+    assert signer(k, Reasoner(), findings_log=str(log)).handle(request(k))[0] == 200
+    before = log.read_bytes()
+    inode = log.stat().st_ino
+    real_fsync = os.fsync
+    failures = []
+
+    def broken_fsync(fd):
+        if os.fstat(fd).st_ino == inode and not failures:
+            failures.append(True)
+            raise OSError("audit fsync failed")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(rs.os, "fsync", broken_fsync)
+    reasoner = Reasoner(verdict=verdict)
+    status, answer = signer(
+        k, reasoner, findings_log=str(log)
+    ).handle(request(k, packet(nonce="cd" * 16)))
+
+    assert len(reasoner.calls) == 1
+    assert failures == [True]
+    assert status == 502
+    assert "attestation" not in answer
+    assert "signature" not in answer
+    assert log.read_bytes() == before
 
 
 def test_concurrent_records_never_cut_each_other(k, tmp_path, monkeypatch):
@@ -1419,3 +1466,543 @@ def test_new_log_unsynced_directory_signs_nothing(k, tmp_path, monkeypatch):
     monkeypatch.setattr(os, "fsync", fsync)
     status, answer = s.handle(request(k))
     assert status == 502 and "signature" not in answer
+
+
+@pytest.mark.parametrize("stage", [
+    "temporary_fsync",
+    "replace",
+    "directory_fsync",
+])
+def test_nonce_compaction_failure_is_fail_closed(
+    k, tmp_path, monkeypatch, stage
+):
+    expired = (NOW - timedelta(days=1)).timestamp()
+    active = "cd" * 16
+    candidate = "ef" * 16
+    later = "ab" * 16
+
+    records = [
+        {"nonce": f"{i:032x}", "at": expired}
+        for i in range(20)
+    ]
+    records.append({
+        "nonce": active,
+        "at": NOW.timestamp(),
+    })
+
+    store = store_at(tmp_path, lines=records)
+    before = store.read_bytes()
+
+    monkeypatch.setattr(
+        rs, "MAX_NONCE_STORE_BYTES", len(before)
+    )
+
+    reasoner = Reasoner()
+    signer_instance = durable(k, reasoner, store)
+
+    assert signer_instance.key_ready() is None
+
+    real_fsync = os.fsync
+    real_replace = os.replace
+    injected = []
+
+    def fail_fsync(fd):
+        mode = os.fstat(fd).st_mode
+
+        matches = (
+            stage == "temporary_fsync"
+            and stat.S_ISREG(mode)
+        ) or (
+            stage == "directory_fsync"
+            and stat.S_ISDIR(mode)
+        )
+
+        if matches:
+            injected.append(stage)
+            raise OSError("injected compaction fsync failure")
+
+        return real_fsync(fd)
+
+    def fail_replace(src, dst):
+        if stage == "replace" and Path(dst) == store:
+            injected.append(stage)
+            raise OSError("injected compaction replace failure")
+
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "fsync", fail_fsync)
+        m.setattr(os, "replace", fail_replace)
+
+        status, answer = signer_instance.handle(
+            request(k, packet(nonce=candidate))
+        )
+
+        assert status == 503
+        assert "signature" not in answer
+        assert not reasoner.calls
+        assert injected == [stage]
+
+        if stage == "directory_fsync":
+            assert not signer_instance.nonces_loaded
+
+            status, answer = signer_instance.handle(
+                request(k, packet(nonce=later))
+            )
+
+            assert status == 503
+            assert "signature" not in answer
+            assert not reasoner.calls
+            assert not signer_instance.nonces_loaded
+
+    if stage in ("temporary_fsync", "replace"):
+        assert store.read_bytes() == before
+
+    # Once storage is healthy, existing reservations
+    # must still be recognized.
+    assert signer_instance.handle(
+        request(k, packet(nonce=active))
+    )[0] == 409
+
+    assert not reasoner.calls
+
+    if stage == "directory_fsync":
+        assert signer_instance.handle(
+            request(k, packet(nonce=candidate))
+        )[0] == 409
+
+        assert not reasoner.calls
+
+    assert signer_instance.handle(
+        request(k, packet(nonce=later))
+    )[0] == 200
+
+    assert len(reasoner.calls) == 1
+
+
+@pytest.mark.parametrize("stage", [
+    "temporary_fsync",
+    "replace",
+    "directory_fsync",
+])
+def test_nonce_compaction_failure_across_restart(
+    k, tmp_path, monkeypatch, stage
+):
+    expired = (NOW - timedelta(days=1)).timestamp()
+    active = "cd" * 16
+    candidate = "ef" * 16
+    later = "ab" * 16
+
+    records = [
+        {"nonce": f"{i:032x}", "at": expired}
+        for i in range(20)
+    ]
+    records.append({
+        "nonce": active,
+        "at": NOW.timestamp(),
+    })
+
+    store = store_at(tmp_path, lines=records)
+
+    monkeypatch.setattr(
+        rs, "MAX_NONCE_STORE_BYTES",
+        store.stat().st_size,
+    )
+
+    reasoner = Reasoner()
+    first = durable(k, reasoner, store)
+
+    assert first.key_ready() is None
+
+    real_fsync = os.fsync
+    real_replace = os.replace
+    injected = []
+
+    def fail_fsync(fd):
+        mode = os.fstat(fd).st_mode
+
+        if (
+            stage == "temporary_fsync"
+            and stat.S_ISREG(mode)
+        ) or (
+            stage == "directory_fsync"
+            and stat.S_ISDIR(mode)
+        ):
+            injected.append(stage)
+            raise OSError("injected fsync failure")
+
+        return real_fsync(fd)
+
+    def fail_replace(src, dst):
+        if stage == "replace" and Path(dst) == store:
+            injected.append(stage)
+            raise OSError("injected replace failure")
+
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "fsync", fail_fsync)
+        m.setattr(os, "replace", fail_replace)
+
+        status, answer = first.handle(
+            request(k, packet(nonce=candidate))
+        )
+
+        assert status == 503
+        assert "signature" not in answer
+        assert not reasoner.calls
+        assert injected == [stage]
+
+    # Simulate process exit by releasing the lifetime lock.
+    assert first.nonce_owner is not None
+    os.close(first.nonce_owner)
+    first.nonce_owner = None
+
+    restarted = durable(k, reasoner, store)
+
+    assert restarted.handle(
+        request(k, packet(nonce=active))
+    )[0] == 409
+
+    assert not reasoner.calls
+
+    if stage == "directory_fsync":
+        assert restarted.handle(
+            request(k, packet(nonce=candidate))
+        )[0] == 409
+
+        assert not reasoner.calls
+
+    assert restarted.handle(
+        request(k, packet(nonce=later))
+    )[0] == 200
+
+    assert len(reasoner.calls) == 1
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("compact", [False, True])
+def test_nonce_clock_rollback_is_refused(
+    k, tmp_path, monkeypatch, restart, compact
+):
+    expired = (NOW - timedelta(days=1)).timestamp()
+
+    records = [
+        {"nonce": f"{i:032x}", "at": expired}
+        for i in range(20)
+    ] if compact else []
+
+    store = store_at(tmp_path, lines=records)
+    clock = Clock()
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store, clock)
+
+    assert s.handle(request(k))[0] == 200
+
+    if compact:
+        monkeypatch.setattr(
+            rs, "MAX_NONCE_STORE_BYTES",
+            store.stat().st_size,
+        )
+
+    clock.now = NOW + SKEW2 + timedelta(seconds=1)
+
+    assert s.handle(request(
+        k,
+        packet(nonce="cd" * 16),
+        asked=clock.now,
+    ))[0] == 200
+
+    assert packet()["nonce"] not in s.nonces
+    assert len(reasoner.calls) == 2
+
+    if compact:
+        header = json.loads(
+            store.read_text().splitlines()[0]
+        )
+        assert header["clock_floor"] == clock.now.timestamp()
+
+    advanced = clock.now
+    clock.now = NOW
+
+    if restart:
+        s = durable(k, reasoner, store, clock)
+
+    before = store.read_bytes()
+
+    status, answer = s.handle(request(k))
+
+    assert status == 503
+    assert "signature" not in answer
+    assert len(reasoner.calls) == 2
+    assert store.read_bytes() == before
+
+    # Recovery is possible once the clock reaches
+    # the durable floor again.
+    clock.now = advanced
+
+    assert s.handle(request(
+        k,
+        packet(nonce="cd" * 16),
+        asked=clock.now,
+    ))[0] == 409
+
+    assert len(reasoner.calls) == 2
+
+
+def test_nonce_failed_reservation_preserves_clock_floor(
+    k, tmp_path, monkeypatch
+):
+    store = store_at(tmp_path)
+    clock = Clock()
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store, clock)
+
+    assert s.handle(request(k))[0] == 200
+
+    floor = s.clock_floor
+    before = store.read_bytes()
+
+    clock.now = NOW + SKEW2 + timedelta(seconds=1)
+
+    with monkeypatch.context() as m:
+        m.setattr(s, "_append", lambda *a, **kw: False)
+
+        status, answer = s.handle(request(
+            k,
+            packet(nonce="cd" * 16),
+            asked=clock.now,
+        ))
+
+        assert status == 503
+        assert "signature" not in answer
+
+    assert s.clock_floor == floor
+    assert packet()["nonce"] in s.nonces
+    assert store.read_bytes() == before
+    assert len(reasoner.calls) == 1
+
+    clock.now = NOW
+
+    assert s.handle(request(k))[0] == 409
+    assert len(reasoner.calls) == 1
+
+
+@pytest.mark.parametrize("floor", [
+    None,
+    True,
+    "invalid",
+    float("inf"),
+    float("-inf"),
+    float("nan"),
+    0,
+])
+def test_nonce_invalid_clock_floor_is_refused(
+    k, tmp_path, floor
+):
+    store = tmp_path / "nonces.jsonl"
+
+    header = {
+        "created": (NOW - timedelta(days=1)).timestamp(),
+        "clock_floor": floor,
+    }
+
+    store.write_text(json.dumps(header) + "\n")
+    store.chmod(0o600)
+
+    before = store.read_bytes()
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store)
+
+    status, answer = s.handle(request(k))
+
+    assert status == 503
+    assert "signature" not in answer
+    assert not reasoner.calls
+    assert store.read_bytes() == before
+
+
+def test_nonce_legacy_store_recovers_clock_floor(
+    k, tmp_path
+):
+    clock = Clock()
+    reasoner = Reasoner()
+
+    store = store_at(tmp_path, lines=[
+        {
+            "nonce": "cd" * 16,
+            "at": NOW.timestamp(),
+        },
+    ])
+
+    before = store.read_bytes()
+
+    s = durable(k, reasoner, store, clock)
+
+    assert s.key_ready() is None
+    assert s.clock_floor == NOW.timestamp()
+    assert store.read_bytes() == before
+
+    clock.now = NOW - timedelta(seconds=1)
+
+    assert s.handle(request(k))[0] == 503
+    assert not reasoner.calls
+
+    clock.now = NOW
+
+    assert s.handle(request(k))[0] == 200
+    assert len(reasoner.calls) == 1
+
+
+def test_nonce_persisted_clock_floor_survives_restart(
+    k, tmp_path
+):
+    store = tmp_path / "nonces.jsonl"
+
+    store.write_text(json.dumps({
+        "created": (NOW - timedelta(days=1)).timestamp(),
+        "clock_floor": NOW.timestamp(),
+    }) + "\n")
+
+    store.chmod(0o600)
+
+    clock = Clock(NOW - timedelta(seconds=1))
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store, clock)
+
+    before = store.read_bytes()
+
+    assert s.handle(request(k))[0] == 503
+    assert not reasoner.calls
+    assert store.read_bytes() == before
+
+    clock.now = NOW
+
+    assert s.handle(request(k))[0] == 200
+    assert len(reasoner.calls) == 1
+
+
+def test_nonce_clock_is_rechecked_after_signature_verification(
+    k, tmp_path, monkeypatch
+):
+    store = store_at(tmp_path)
+    clock = Clock()
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store, clock)
+
+    assert s.handle(request(k))[0] == 200
+
+    real_verify = rg.verify
+    before = store.read_bytes()
+
+    def verify_then_rollback(*args, **kwargs):
+        result = real_verify(*args, **kwargs)
+        clock.now = NOW - timedelta(seconds=1)
+        return result
+
+    req = request(k, packet(nonce="cd" * 16))
+
+    with monkeypatch.context() as m:
+        m.setattr(rg, "verify", verify_then_rollback)
+        status, answer = s.handle(req)
+
+    assert status == 503
+    assert "signature" not in answer
+    assert len(reasoner.calls) == 1
+    assert store.read_bytes() == before
+
+
+def test_nonce_request_expiring_before_reservation_is_refused(
+    k, tmp_path, monkeypatch
+):
+    store = store_at(tmp_path)
+    clock = Clock()
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store, clock)
+
+    assert s.key_ready() is None
+
+    before = store.read_bytes()
+    real_verify = rg.verify
+
+    def verify_then_advance(*args, **kwargs):
+        result = real_verify(*args, **kwargs)
+        clock.now = NOW + timedelta(
+            seconds=rg.CLOCK_SKEW_S + 1
+        )
+        return result
+
+    req = request(k)
+
+    with monkeypatch.context() as m:
+        m.setattr(rg, "verify", verify_then_advance)
+        status, answer = s.handle(req)
+
+    assert status == 403
+    assert "signature" not in answer
+    assert not reasoner.calls
+    assert store.read_bytes() == before
+
+
+def test_concurrent_reservation_refuses_invalidated_nonce_cache(
+    k, tmp_path, monkeypatch
+):
+    store = store_at(tmp_path)
+    reasoner = Reasoner()
+    s = durable(k, reasoner, store)
+
+    assert s.key_ready() is None
+
+    barrier = threading.Barrier(2)
+    original_ready = s.key_ready
+    results = []
+    reservations = []
+
+    def synchronized_ready():
+        result = original_ready()
+        barrier.wait(timeout=10)
+        return result
+
+    def failed_reservation(entry, path=None):
+        reservations.append(entry)
+        s.nonces_loaded = False
+        return False
+
+    monkeypatch.setattr(
+        s, "key_ready", synchronized_ready
+    )
+    monkeypatch.setattr(
+        s, "_append", failed_reservation
+    )
+
+    requests = [
+        request(k, packet(nonce="cd" * 16)),
+        request(k, packet(nonce="ef" * 16)),
+    ]
+
+    before = store.read_bytes()
+
+    def run(req):
+        results.append(s.handle(req))
+
+    threads = [
+        threading.Thread(target=run, args=(req,))
+        for req in requests
+    ]
+
+    for thread in threads:
+        thread.start()
+
+    for thread in threads:
+        thread.join(timeout=15)
+
+    assert not any(t.is_alive() for t in threads)
+    assert len(results) == 2
+    assert all(status == 503 for status, _ in results)
+    assert all("signature" not in answer
+               for _, answer in results)
+
+    assert len(reservations) == 1
+    assert not s.nonces_loaded
+    assert not reasoner.calls
+    assert store.read_bytes() == before

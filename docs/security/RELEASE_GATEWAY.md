@@ -326,20 +326,55 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   checks of the readiness workflow are not the release authority.
 - G2 (done in code, 2026-10-17; key moved to company-review-signer by F1): reviews are signed by a key that only the signer holds and are bound to
   the exact release diff and a gateway nonce; database review rows are no longer evidence. The reviewer public key is enrolled in the signed policy.
-- G3 (done in code, 2026-10-17): `app/release_gateway_service.py`, one candidate per tick: fetch main into its own
-  clone; stop unless main descends from the applied release; changed paths, diff and payload digest
-  (`payload_listing`, the deploy script's exact file list) from its own clone; its own checks; a signed review with
-  a fresh nonce; LOW → `gateway_approve` + sign → outbox (`.json` renamed in last); HIGH, migration or auto-release
-  off → unsigned draft in the founder queue. Each commit is decided once (no repeated checks or model calls);
-  infrastructure failures retry at most `MAX_ATTEMPTS` times; a pending host release or no applied release stops it.
-  After the reviewer rejects a candidate, every later candidate on the same release base goes to the founder (a
-  trivial new commit does not buy a new review). A review whose outcome is unknown (a transport error or a 502/500 after the signer may have
-  asked the model) counts the same as a rejection on that base and decides the commit (REVIEW_UNKNOWN); only a review
-  that was certainly not asked (no socket, connect error, signer 400/403/409/503) is retried, bounded. The state file
-  is fsynced with its directory, and the attempt is counted before checks and review run. Ticks hold an exclusive lock; a malformed state file refuses;
-  freshness of the review and the manifest's lifetime start after the review, not at the start of the tick; git
-  runs without hooks or textconv. The systemd timer, the gateway user, its clone credential (the
-  clone must be the gateway user's own, mode 0700) and its checks container are set up by the owner on the host (H2, H4, H5). A signed manifest the host has not applied before it expires needs the founder.
+- G3 (gateway review and publication durability):
+  `app/release_gateway_service.py` processes one candidate per tick
+  under an exclusive lock. It computes the candidate's exact diff,
+  changed paths and payload digest, runs trusted checks, and requests
+  a signed review bound to a fresh nonce.
+
+  Before contacting the signer, the gateway durably records an
+  `in_flight` entry containing the candidate SHA, release base and nonce.
+  An interrupted review is recovered as REVIEW_UNKNOWN before another
+  candidate is selected. The original release base receives a rejection
+  count, and the interrupted candidate is not reviewed again.
+
+  Only failures known to occur before the reviewer was asked may clear
+  the in-flight entry and enter the existing bounded retry path.
+  Final decisions and removal of the in-flight entry are persisted
+  together. State writes fsync both the file and its directory.
+
+  Before exposing a signed manifest or founder draft, the gateway
+  persists PUBLICATION_PENDING. Successful publication is followed
+  by the corresponding SIGNED or FOUNDER_REQUIRED decision.
+  An interrupted publication blocks subsequent gateway processing.
+  The gateway does not infer whether the host consumed the manifest
+  and does not automatically republish it or repeat the review.
+
+  State version 2 preserves completed legacy decisions and counters.
+  Legacy states with unresolved positive attempt counts are refused
+  until founder reconciliation. Unsupported versions and malformed
+  counters or in-flight records are refused.
+
+  Later candidates on a release base with a recorded rejection
+  require founder approval rather than automatic release.
+
+  Recovery requires the founder to stop the gateway timer, preserve
+  the original state and review evidence, inspect the host ledger,
+  pending transaction, identity report, outbox and founder queue,
+  and establish the actual publication outcome before authorizing
+  any state repair. An uncertain outcome must not be converted into
+  an approval or permission to repeat a review.
+
+  State files must not be deleted or reset as a recovery mechanism.
+  The protocol assumes preservation of the trusted gateway state;
+  deletion or rollback of that state is not covered by the
+  interrupted-review recovery guarantee.
+
+  Freshness of the review and manifest lifetime start after the
+  review. Git runs without hooks or textconv. Existing host identity,
+  policy, image binding and release admission requirements remain
+  mandatory.
+
 - Host liveness (F2–F4, founder-approved 2026-10-18, done in code): F2 every failure once `pending` names the
   manifest is APPLY_FAILED with the manifest and signature kept; an invalid entry is REJECTED; infrastructure before
   pending (fetch, git, unreadable policy) is RETRY_LATER with nothing moved. F3 the release directory is
@@ -426,3 +461,72 @@ checked against a root-written `bootstrap: true` ready record (`prepare --founde
 applied, `install-release-bundle.py install <applied SHA>` installs its bundle. Without pins the driver ABORTs and
 nothing changes. (The 2026-10-31 public cutover instead used a one-time founder-signed exception; it is not a
 supported procedure.)
+
+
+### Interrupted publication reconciliation
+
+Before exposing a founder draft or signed gateway manifest,
+the gateway durably records PUBLICATION_PENDING together
+with publication metadata:
+
+- Candidate SHA and parent SHA.
+- Release sequence and artifact basename.
+- Publication kind: founder or gateway.
+- SHA-256 of the canonical payload.
+- SHA-256 of the gateway signature, or null for founder drafts.
+
+For gateway publication, the signature directory entry is
+synchronized before the manifest becomes visible. The
+directory is synchronized again after manifest publication.
+
+Publication metadata survives subsequent WAITING ticks.
+Malformed, missing or inconsistent metadata is refused.
+An unresolved publication blocks further gateway processing.
+
+The founder must reconcile interrupted publication with
+review scheduling stopped and host activity accounted for.
+
+Preserve the gateway state, host ledger, identity report,
+visible artifacts, temporary artifacts and relevant logs.
+
+Compare artifact identity, sequence, parent and SHA-256
+against the persisted publication metadata.
+
+For founder drafts, hash the canonical JSON representation.
+For gateway artifacts, hash the exact manifest and signature
+bytes and independently verify the release signature.
+
+A matching hash establishes artifact consistency, not
+authorization, successful deployment or release acceptance.
+
+Inspect the host ledger and pending release state before
+concluding whether a manifest was consumed or applied.
+
+Missing artifacts do not establish that publication failed.
+Visible artifacts do not establish that deployment succeeded.
+
+Do not automatically republish, repeat the review, reset
+gateway state or infer approval from an interrupted operation.
+
+Resume scheduling only after a separately reviewed
+reconciliation procedure establishes the final disposition.
+
+These guarantees assume trusted persistent storage and
+durable, correctly provisioned publication directories.
+
+### Durable directory hierarchy
+
+Before publishing persistent gateway state or release
+artifacts, the gateway synchronizes the directory hierarchy,
+including existing ancestors.
+
+An interrupted directory creation must not permit JSON
+publication before directory durability is re-established.
+
+Directory synchronization failures propagate to the caller.
+The existing interrupted-review and publication recovery
+rules remain in force.
+
+This assumes a trusted filesystem supporting directory fsync.
+Fault-injection tests do not constitute physical power-loss
+verification.

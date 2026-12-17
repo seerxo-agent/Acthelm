@@ -8,11 +8,13 @@ import os
 import runpy
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 LOCK = Path("/var/lib/release-host/install.lock")
 NAME = "company-review-signer"
 NETWORK = "company-review-net"
+LEGACY_FENCE_SECONDS = 601
 
 
 def require(condition, message):
@@ -150,9 +152,54 @@ def verify_created(info, image):
     )
 
 
+def verify_stopped(run, old_id):
+    info = json.loads(
+        run("container", "inspect", old_id)
+    )[0]
+
+    require(
+        info["Id"] == old_id
+        and info["State"]["Running"] is False
+        and info["State"]["Status"] == "exited"
+        and info["HostConfig"]["RestartPolicy"]["Name"] == "no",
+        "previous signer is not safely stopped",
+    )
+
+
+def wait_legacy_fence(
+    *, monotonic, wall_clock, sleep
+):
+    started = monotonic()
+    wall_started = wall_clock()
+    previous_wall = wall_started
+
+    while True:
+        elapsed = monotonic() - started
+        current_wall = wall_clock()
+
+        require(
+            current_wall >= previous_wall,
+            "clock rollback during signer transition",
+        )
+
+        previous_wall = current_wall
+
+        if elapsed >= LEGACY_FENCE_SECONDS:
+            require(
+                current_wall - wall_started > 600,
+                "insufficient wall-clock progress during transition",
+            )
+            return
+
+        sleep(min(1.0, LEGACY_FENCE_SECONDS - elapsed))
+
+
 def replace_signer(
     sha, image, evidence, statement, signature,
-    *, preflight, run=docker
+    *, preflight, run=docker,
+    monotonic=time.monotonic,
+    wall_clock=time.time,
+    sleep=time.sleep
 ):
     # No activation command is allowed before verification.
     preflight(sha, image, evidence, statement, signature)
@@ -180,6 +227,17 @@ def replace_signer(
     # Retain the old container but prevent automatic restart.
     run("update", "--restart=no", NAME)
     run("stop", NAME)
+    verify_stopped(run, old["Id"])
+
+    print("LEGACY NONCE FENCE: waiting 601 seconds", flush=True)
+
+    wait_legacy_fence(
+        monotonic=monotonic,
+        wall_clock=wall_clock,
+        sleep=sleep,
+    )
+
+    verify_stopped(run, old["Id"])
     run("rename", NAME, backup)
 
     created = run(*activation_command(image))
@@ -189,6 +247,7 @@ def replace_signer(
     )[0]
 
     verify_created(info, image)
+    verify_stopped(run, old["Id"])
 
     run("start", created)
 
