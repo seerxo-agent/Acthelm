@@ -26,11 +26,31 @@ def reader(monkeypatch):
 
 
 def record(verdict="REJECT", cms=None, **extra):
+    rejected = verdict == "REJECT"
+    invalid = verdict == "INVALID"
+
     entry = {
+        "at": "2026-12-17T10:00:00+00:00",
+        "reviewer": "codex",
         "verdict": verdict,
+        "base": "a" * 40,
+        "sha": "b" * 40,
+        "nonce": "c" * 32,
+        "fingerprint": "d" * 64,
+        "packet_sha256": None if invalid else "e" * 64,
+        "model": None if invalid else "codex",
         "finding_claims_cms": cms,
-        "findings": ["SECURITY"],
-        "finding_count": 1,
+        "audit_recipient_sha256": "f" * 64,
+        "findings": (
+            ["DEFECT"] if rejected
+            else ["invalid_review_output"] if invalid
+            else []
+        ),
+        "finding_count": int(rejected),
+        "findings_truncated": False,
+        "finding_locations": [0] if rejected else [],
+        "finding_lines": [2] if rejected else [],
+        "finding_reasons": ["INCORRECT_BEHAVIOUR"] if rejected else [],
     }
     entry.update(extra)
     return entry
@@ -49,8 +69,8 @@ def record(verdict="REJECT", cms=None, **extra):
     record(answer_sha256="a" * 64, answer_bytes=123),
     record(verdict="UNKNOWN"),
     record(findings="SECURITY"),
-    record(verdict="APPROVE"),
-    record(verdict="INVALID"),
+    record(verdict="APPROVE", findings=["DEFECT"]),
+    record(verdict="INVALID", finding_count=1),
     record(
         verdict="INVALID",
         findings=["invalid_review_output", "answer_not_sealed"],
@@ -70,7 +90,7 @@ def test_incomplete_evidence_fails(reader, tmp_path, capsys, entry):
 
 @pytest.mark.parametrize("verdict,findings", [
     ("APPROVE", []),
-    ("REJECT", ["SECURITY"]),
+    ("REJECT", ["DEFECT"]),
     ("INVALID", ["invalid_review_output"]),
 ])
 def test_removed_cms_field_fails(
@@ -352,3 +372,80 @@ def test_invalid_historical_nonce_refused(nonce):
 
     with pytest.raises(ValueError, match="nonce"):
         audit_boundary.describe_prefix(encode_record(entry))
+
+
+@pytest.mark.parametrize("field", list(record(cms="sealed")))
+def test_missing_required_v2_field_never_decrypts(
+    reader, tmp_path, capsys, monkeypatch, field
+):
+    def forbidden(*args):
+        pytest.fail("malformed record reached CMS decryption")
+
+    monkeypatch.setitem(
+        reader.__globals__, "open_answer", forbidden
+    )
+
+    entry = record(cms="sealed")
+    del entry[field]
+
+    log = tmp_path / "findings.jsonl"
+    log.write_text(json.dumps(entry) + "\n")
+
+    assert reader(str(log), "unused") == 1
+    assert json.loads(capsys.readouterr().out)["answer"] is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"verdict": "UNKNOWN"},
+    {"finding_count": True},
+    {"finding_count": -1},
+    {"finding_count": 2},
+    {"findings_truncated": True},
+    {"finding_locations": [False]},
+    {"finding_lines": [0]},
+    {"finding_reasons": []},
+    {"finding_reasons": ["UNKNOWN_REASON"]},
+    {"finding_reasons": ["CONTEXT_MISSING"]},
+    {"findings": ["UNKNOWN_KIND"]},
+    {"packet_sha256": None},
+    {"audit_recipient_sha256": None},
+    {"model": None},
+    {"nonce": "invalid"},
+    {"sha": "invalid"},
+])
+def test_malformed_sealed_metadata_never_decrypts(
+    reader, tmp_path, capsys, monkeypatch, extra
+):
+    def forbidden(*args):
+        pytest.fail("malformed metadata reached decryption")
+
+    monkeypatch.setitem(
+        reader.__globals__, "open_answer", forbidden
+    )
+
+    log = tmp_path / "findings.jsonl"
+    log.write_text(
+        json.dumps(record(cms="sealed", **extra)) + "\n"
+    )
+
+    assert reader(str(log), "unused") == 1
+    assert json.loads(capsys.readouterr().out)["answer"] is None
+
+
+def test_cms_only_record_refused(
+    reader, tmp_path, capsys, monkeypatch
+):
+    def forbidden(*args):
+        pytest.fail("CMS-only record reached decryption")
+
+    monkeypatch.setitem(
+        reader.__globals__, "open_answer", forbidden
+    )
+
+    log = tmp_path / "findings.jsonl"
+    log.write_text(
+        json.dumps({"finding_claims_cms": "sealed"}) + "\n"
+    )
+
+    assert reader(str(log), "unused") == 1
+    assert json.loads(capsys.readouterr().out)["answer"] is None

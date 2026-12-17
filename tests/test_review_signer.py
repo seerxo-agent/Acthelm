@@ -1246,7 +1246,26 @@ def test_failed_openssl_output_is_never_used(k, tmp_path, monkeypatch, fake):
     monkeypatch.setattr(rs, "OPENSSL", str(tool))
     certs = k["recipients"].read_bytes()
     log = tmp_path / "one.jsonl"
-    log.write_text(json.dumps({"finding_claims_cms": "x"}) + "\n\n")
+    entry = {
+        "at": "2026-12-17T10:00:00+00:00",
+        "reviewer": "codex",
+        "verdict": "INVALID",
+        "base": "a" * 40,
+        "sha": "b" * 40,
+        "nonce": "c" * 32,
+        "fingerprint": "d" * 64,
+        "packet_sha256": None,
+        "model": None,
+        "findings": ["invalid_review_output"],
+        "finding_count": 0,
+        "findings_truncated": False,
+        "finding_locations": [],
+        "finding_lines": [],
+        "finding_reasons": [],
+        "audit_recipient_sha256": "f" * 64,
+        "finding_claims_cms": "x",
+    }
+    log.write_text(json.dumps(entry) + "\n\n")
     r = subprocess.run([sys.executable, str(ROOT / "scripts/read-review-findings.py"), str(log), "k"],
                        capture_output=True, text=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"})
     assert r.returncode == 1 and "record 2: not a JSON record" in r.stderr
@@ -1386,7 +1405,26 @@ def test_same_issuer_and_serial_both_read(tmp_path):
         pairs.append((key, cert))
     log = tmp_path / "findings.jsonl"
     cms = rs.seal_answer(reject([finding(claim="drops the check")]), b"".join(c.read_bytes() for _, c in pairs))
-    log.write_text(json.dumps({"finding_claims_cms": cms}) + "\n")
+    entry = {
+        "at": "2026-12-17T10:00:00+00:00",
+        "reviewer": "codex",
+        "verdict": "REJECT",
+        "base": "a" * 40,
+        "sha": "b" * 40,
+        "nonce": "c" * 32,
+        "fingerprint": "d" * 64,
+        "packet_sha256": "e" * 64,
+        "model": rs.rg.REVIEW_MODEL,
+        "findings": [finding()["kind"]],
+        "finding_count": 1,
+        "findings_truncated": False,
+        "finding_locations": [0],
+        "finding_lines": [finding()["line"]],
+        "finding_reasons": [finding()["reason_code"]],
+        "audit_recipient_sha256": "f" * 64,
+        "finding_claims_cms": cms,
+    }
+    log.write_text(json.dumps(entry) + "\n")
     for key, _ in pairs:
         r = subprocess.run([sys.executable, str(ROOT / "scripts/read-review-findings.py"), str(log), str(key)],
                            capture_output=True, text=True)

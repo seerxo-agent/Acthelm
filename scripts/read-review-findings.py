@@ -23,12 +23,159 @@ Without these options, only V2 records are accepted.
 import argparse
 import io
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audit_boundary
+
+
+
+V2_FIELDS = frozenset({
+    "at", "reviewer", "verdict", "base", "sha",
+    "nonce", "fingerprint", "packet_sha256",
+    "findings", "model", "finding_locations",
+    "finding_lines", "finding_reasons",
+    "finding_claims_cms", "audit_recipient_sha256",
+    "finding_count", "findings_truncated",
+})
+
+
+REASON_CODES = {
+    "DEFECT": (
+        "INCORRECT_BEHAVIOUR",
+        "CONTROL_WEAKENED",
+        "CREDENTIAL_EXPOSURE",
+        "DATA_LOSS",
+        "PRIVILEGE_ESCALATION",
+        "EVIDENCE_INCONSISTENCY",
+    ),
+    "INSUFFICIENT_CONTEXT": (
+        "CONTEXT_MISSING",
+        "SECURITY_QUESTION_OPEN",
+    ),
+}
+
+
+def is_hex(value, length):
+    return (
+        isinstance(value, str)
+        and re.fullmatch(
+            rf"[0-9a-f]{{{length}}}", value
+        ) is not None
+    )
+
+
+def validate_v2(entry, cms):
+    if set(entry) | {"finding_claims_cms"} != V2_FIELDS:
+        raise ValueError("invalid V2 record fields")
+
+    verdict = entry["verdict"]
+
+    if verdict not in ("APPROVE", "REJECT", "INVALID"):
+        raise ValueError("invalid verdict")
+
+    for field in ("at", "reviewer"):
+        value = entry[field]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"invalid {field}")
+
+    for field, length in (
+        ("base", 40),
+        ("sha", 40),
+        ("fingerprint", 64),
+    ):
+        if not is_hex(entry[field], length):
+            raise ValueError(f"invalid {field}")
+
+    nonce = entry["nonce"]
+    if (
+        not isinstance(nonce, str)
+        or re.fullmatch(r"[0-9a-f]{32,64}", nonce) is None
+    ):
+        raise ValueError("invalid nonce")
+
+    packet_hash = entry["packet_sha256"]
+    recipient = entry["audit_recipient_sha256"]
+    model = entry["model"]
+
+    if verdict == "INVALID":
+        if packet_hash is not None or model is not None:
+            raise ValueError("invalid unsigned metadata")
+    else:
+        if not is_hex(packet_hash, 64):
+            raise ValueError("invalid packet_sha256")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("invalid model")
+
+    if recipient is not None and not is_hex(recipient, 64):
+        raise ValueError("invalid audit recipient digest")
+
+    if (verdict != "INVALID" or cms is not None) and recipient is None:
+        raise ValueError("missing audit recipient digest")
+
+    count = entry["finding_count"]
+    truncated = entry["findings_truncated"]
+
+    if type(count) is not int or count < 0:
+        raise ValueError("invalid finding count")
+
+    if type(truncated) is not bool or truncated != (count > 50):
+        raise ValueError("invalid truncation metadata")
+
+    findings = entry["findings"]
+    locations = entry["finding_locations"]
+    lines = entry["finding_lines"]
+    reasons = entry["finding_reasons"]
+
+    for values in (findings, locations, lines, reasons):
+        if not isinstance(values, list):
+            raise ValueError("invalid finding metadata")
+
+    if not all(
+        isinstance(value, str) and value
+        for value in findings + reasons
+    ):
+        raise ValueError("invalid finding codes")
+
+    if verdict in ("APPROVE", "INVALID"):
+        expected = (
+            [] if verdict == "APPROVE"
+            else ["invalid_review_output"]
+        )
+        if count or findings != expected or locations or lines or reasons:
+            raise ValueError("inconsistent finding metadata")
+
+        if verdict == "APPROVE" and cms is not None:
+            raise ValueError("unexpected sealed approval")
+
+    else:
+        selected = min(count, 50)
+
+        if count == 0 or cms is None:
+            raise ValueError("missing required sealed answer")
+
+        if not all(
+            len(values) == selected
+            for values in (findings, locations, lines, reasons)
+        ):
+            raise ValueError("inconsistent finding lengths")
+
+        for kind, reason in zip(findings, reasons):
+            if reason not in REASON_CODES.get(kind, ()):
+                raise ValueError("invalid finding reason code")
+
+        for location, line in zip(locations, lines):
+            if location is None:
+                if line is not None:
+                    raise ValueError("invalid global finding location")
+            elif (
+                type(location) is not int or location < 0
+                or type(line) is not int or line < 1
+            ):
+                raise ValueError("invalid finding location")
 
 
 def open_answer(cms: str, key: str):
@@ -93,9 +240,9 @@ def main(log: str, key: str, *, trusted_boundary=None) -> int:
 
             present = "finding_claims_cms" in entry
             cms = entry.pop("finding_claims_cms", None)
-            entry["answer"] = None
-
             try:
+                if "answer" in entry:
+                    raise ValueError("unexpected plaintext answer")
                 verdict = entry.get("verdict")
                 findings = entry.get("findings", [])
 
@@ -109,6 +256,8 @@ def main(log: str, key: str, *, trusted_boundary=None) -> int:
                         or "answer_sha256" in entry
                         or "answer_bytes" in entry):
                     raise ValueError("incomplete audit evidence: answer not sealed")
+
+                validate_v2(entry, cms)
 
                 if cms is None:
                     if verdict == "APPROVE":
@@ -127,7 +276,9 @@ def main(log: str, key: str, *, trusted_boundary=None) -> int:
 
             except (ValueError, OSError, subprocess.TimeoutExpired) as error:
                 failed = 1
+                entry["answer"] = None
                 print(f"record {number}: {error}", file=sys.stderr)
+            entry.setdefault("answer", None)
             print(json.dumps(entry, indent=2, sort_keys=True))
     return failed
 
