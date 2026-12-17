@@ -64,22 +64,27 @@ def test_the_measured_bytes_are_the_bytes_sent(monkeypatch):
     p = sized(LIMIT, ALL)
     sent = {}
 
-    class Response:
-        def __enter__(self):
-            return self
+    from email.message import Message
+    from io import BytesIO
 
-        def __exit__(self, *exc):
-            return False
+    class Response(BytesIO):
+        status = 200
 
-        def read(self, n=-1):
-            return b"{}"
+        def __init__(self):
+            super().__init__(b"{}")
+            self.headers = Message()
+            self.headers["Content-Length"] = "2"
 
-    def urlopen(req, timeout):
+    def open_response(req, timeout):
+        assert req.full_url == "http://reasoner/run"
+        assert req.get_method() == "POST"
+        assert timeout == rs.REVIEW_TIMEOUT_S + 60
         sent["data"], sent["length"] = req.data, len(req.data)
         return Response()
 
-    monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
-    rs.reasoner_ask("http://reasoner")(rg.reasoner_request(p, rs.REVIEW_PROVIDER, rs.REVIEW_TIMEOUT_S))
+    monkeypatch.setattr(rs, "open_reasoner_response", open_response)
+    result = rs.reasoner_ask("http://reasoner")(rg.reasoner_request(p, rs.REVIEW_PROVIDER, rs.REVIEW_TIMEOUT_S))
+    assert result == {}
     assert sent["length"] == LIMIT == size(p)
     assert sent["data"] == json.dumps(rg.reasoner_request(p, rs.REVIEW_PROVIDER, rs.REVIEW_TIMEOUT_S)).encode()
     assert sent["data"].isascii()
