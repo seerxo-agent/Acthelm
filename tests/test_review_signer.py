@@ -646,11 +646,13 @@ def test_each_verdict_is_recorded_without_the_diff_and_signing_stops_if_it_canno
     assert DIFF not in log.read_text() and oct(log.stat().st_mode & 0o777) == "0o600"
     log.chmod(0o644)                                           # a log others can read is never used
     status, answer = signer(k, Reasoner(), findings_log=str(log)).handle(request(k, packet(nonce="cd" * 16)))
-    assert status == 502 and "attestation" not in answer
+    assert status == 503 and "attestation" not in answer
+    assert "signature" not in answer
     link = tmp_path / "link.jsonl"
     link.symlink_to(tmp_path / "elsewhere.jsonl")              # nor a link to another file
     status, answer = signer(k, Reasoner(), findings_log=str(link)).handle(request(k, packet(nonce="ef" * 16)))
-    assert status == 502 and "attestation" not in answer
+    assert status == 503 and "attestation" not in answer
+    assert "signature" not in answer
 
 
 def test_the_production_signer_refuses_to_sign_without_a_findings_log(k):
@@ -669,7 +671,7 @@ def test_an_unwritable_log_is_found_before_the_model_is_asked(k, tmp_path):
     s = rs.Signer(str(k["reviewer"][0]), k["gateway"][1], reasoner, clock=lambda: NOW,
                   findings_log=str(tmp_path / "missing" / "findings.jsonl"), require_findings_log=True)
     status, answer = s.handle(request(k))
-    assert status == 503 and "cannot be written" in answer["error"] and reasoner.calls == []
+    assert status == 503 and "cannot be verified safely" in answer["error"] and reasoner.calls == []
 
 
 @pytest.mark.parametrize("kind", ["directory", "fifo", "hardlink"])
@@ -681,8 +683,11 @@ def test_a_log_that_is_not_a_private_single_file_is_never_used(k, tmp_path, kind
         os.mkfifo(log, 0o600)
     else:
         log.write_text(""); log.chmod(0o600); os.link(log, tmp_path / "other.jsonl")
-    status, answer = signer(k, Reasoner(), findings_log=str(log)).handle(request(k))
-    assert status == 502 and "attestation" not in answer
+    reasoner = Reasoner()
+    status, answer = signer(k, reasoner, findings_log=str(log)).handle(request(k))
+    assert status == 503 and "attestation" not in answer
+    assert "signature" not in answer
+    assert reasoner.calls == []
 
 
 # Synthetic, non-secret values shaped like secrets a diff can carry (none is a real credential).
@@ -1015,15 +1020,16 @@ def test_a_failed_audit_fsync_signs_nothing(k, tmp_path, monkeypatch, verdict):
     inode = log.stat().st_ino
     real_fsync = os.fsync
     failures = []
+    reasoner = Reasoner(verdict=verdict)
 
     def broken_fsync(fd):
-        if os.fstat(fd).st_ino == inode and not failures:
+        if (os.fstat(fd).st_ino == inode and not failures
+                and reasoner.calls and log.stat().st_size > len(before)):
             failures.append(True)
             raise OSError("audit fsync failed")
         return real_fsync(fd)
 
     monkeypatch.setattr(rs.os, "fsync", broken_fsync)
-    reasoner = Reasoner(verdict=verdict)
     status, answer = signer(
         k, reasoner, findings_log=str(log)
     ).handle(request(k, packet(nonce="cd" * 16)))
@@ -2006,3 +2012,503 @@ def test_concurrent_reservation_refuses_invalidated_nonce_cache(
     assert not s.nonces_loaded
     assert not reasoner.calls
     assert store.read_bytes() == before
+
+
+
+def test_findings_readiness_fsync_failure_never_asks(k, tmp_path, monkeypatch):
+    log = tmp_path / "findings.jsonl"
+    log.touch(mode=0o600)
+    inode = log.stat().st_ino
+    real_fsync = os.fsync
+    reasoner = Reasoner()
+
+    def fail(fd):
+        if os.fstat(fd).st_ino == inode:
+            raise OSError("readiness fsync failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(rs.os, "fsync", fail)
+    status, answer = signer(
+        k, reasoner, findings_log=str(log)
+    ).handle(request(k))
+
+    assert status == 503
+    assert reasoner.calls == []
+    assert "signature" not in answer
+    assert "attestation" not in answer
+
+
+@pytest.mark.parametrize("verdict", ["APPROVE", "REJECT"])
+def test_failed_findings_truncate_blocks_later_verdicts(
+    k, tmp_path, monkeypatch, verdict
+):
+    log = tmp_path / "findings.jsonl"
+    reasoner = Reasoner(verdict=verdict)
+    s = signer(k, reasoner, findings_log=str(log))
+
+    assert s.handle(request(k))[0] == 200
+    before = log.read_bytes()
+    inode = log.stat().st_ino
+    real_write = rs._write_all
+    real_truncate = os.ftruncate
+
+    def torn(fd, data):
+        if os.fstat(fd).st_ino == inode:
+            os.write(fd, data[:5])
+            raise OSError("partial findings write")
+        return real_write(fd, data)
+
+    def broken_truncate(fd, size):
+        if os.fstat(fd).st_ino == inode:
+            raise OSError("findings truncate failed")
+        return real_truncate(fd, size)
+
+    with monkeypatch.context() as m:
+        m.setattr(rs, "_write_all", torn)
+        m.setattr(rs.os, "ftruncate", broken_truncate)
+        status, answer = s.handle(
+            request(k, packet(nonce="cd" * 16))
+        )
+
+    assert status == 502
+    assert "signature" not in answer
+    assert "attestation" not in answer
+    assert s.findings_blocked
+
+    damaged = log.read_bytes()
+    assert damaged.startswith(before)
+    assert len(damaged) == len(before) + 5
+    assert not damaged.endswith(b"\\n")
+
+    calls = len(reasoner.calls)
+    status, answer = s.handle(
+        request(k, packet(nonce="ef" * 16))
+    )
+
+    assert status == 503
+    assert "signature" not in answer
+    assert len(reasoner.calls) == calls
+    assert log.read_bytes() == damaged
+
+    restarted_reasoner = Reasoner()
+    restarted = signer(
+        k, restarted_reasoner, findings_log=str(log)
+    )
+
+    status, answer = restarted.handle(
+        request(k, packet(nonce="12" * 16))
+    )
+
+    assert status == 503
+    assert "signature" not in answer
+    assert restarted_reasoner.calls == []
+    assert log.read_bytes() == damaged
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"verdict":',
+    b'not-json\\n',
+    b'[]\\n',
+    b'null\\n',
+    b'{}',
+    b'\\n',
+    b'\\xff\\n',
+])
+def test_findings_invalid_framing_refuses_without_repair(
+    k, tmp_path, raw
+):
+    log = tmp_path / "findings.jsonl"
+    log.write_bytes(raw)
+    log.chmod(0o600)
+
+    reasoner = Reasoner()
+    status, answer = signer(
+        k, reasoner, findings_log=str(log)
+    ).handle(request(k))
+
+    assert status == 503
+    assert reasoner.calls == []
+    assert "signature" not in answer
+    assert "attestation" not in answer
+    assert log.read_bytes() == raw
+
+
+def test_zero_byte_write_fails_without_spinning(monkeypatch):
+    calls = []
+
+    def no_progress(fd, data):
+        calls.append(len(data))
+        return 0
+
+    monkeypatch.setattr(rs.os, "write", no_progress)
+
+    with pytest.raises(OSError, match="no progress"):
+        rs._write_all(-1, b"record")
+
+    assert calls == [6]
+
+
+
+@pytest.mark.parametrize("verdict", ["APPROVE", "REJECT"])
+def test_audit_pending_survives_failed_rollback_fsync(
+    k, tmp_path, monkeypatch, verdict
+):
+    log = tmp_path / "findings.jsonl"
+    pending = tmp_path / "findings.jsonl.pending"
+
+    reasoner = Reasoner(verdict=verdict)
+    s = signer(k, reasoner, findings_log=str(log))
+
+    assert s.handle(request(k))[0] == 200
+    assert not pending.exists()
+
+    before = log.read_bytes()
+    inode = log.stat().st_ino
+    real_fsync = os.fsync
+    real_write = rs._write_all
+    failures = []
+    started = []
+
+    def broken_write(fd, data):
+        if os.fstat(fd).st_ino == inode:
+            assert pending.exists()
+            started.append(True)
+            os.write(fd, data[:5])
+            raise OSError("audit append failed")
+        return real_write(fd, data)
+
+    def broken_fsync(fd):
+        if os.fstat(fd).st_ino == inode and started:
+            failures.append(True)
+            raise OSError("rollback fsync failed")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(rs, "_write_all", broken_write)
+        m.setattr(rs.os, "fsync", broken_fsync)
+
+        status, answer = s.handle(
+            request(k, packet(nonce="cd" * 16))
+        )
+
+    assert status == 502
+    assert "signature" not in answer
+    assert "attestation" not in answer
+    assert started == [True]
+    assert failures == [True]
+    assert s.findings_blocked
+    assert pending.exists()
+
+    # The log looks intact, but rollback durability is unproven.
+    assert log.read_bytes() == before
+
+    restarted_reasoner = Reasoner()
+    restarted = signer(
+        k, restarted_reasoner, findings_log=str(log)
+    )
+
+    status, answer = restarted.handle(
+        request(k, packet(nonce="ef" * 16))
+    )
+
+    assert status == 503
+    assert "signature" not in answer
+    assert restarted_reasoner.calls == []
+    assert pending.exists()
+    assert log.read_bytes() == before
+
+
+@pytest.mark.parametrize("verdict", ["APPROVE", "REJECT"])
+def test_audit_pending_removed_after_durable_record(
+    k, tmp_path, verdict
+):
+    log = tmp_path / "findings.jsonl"
+    pending = tmp_path / "findings.jsonl.pending"
+
+    s = signer(k, Reasoner(verdict=verdict),
+               findings_log=str(log))
+
+    status, answer = s.handle(request(k))
+
+    assert status == 200
+    assert answer["attestation"]["verdict"] == verdict
+    assert "signature" in answer
+    assert not pending.exists()
+    assert json.loads(log.read_text())["verdict"] == verdict
+
+
+def test_audit_pending_creation_failure_never_appends(
+    k, tmp_path, monkeypatch
+):
+    log = tmp_path / "findings.jsonl"
+    reasoner = Reasoner()
+    s = signer(k, reasoner, findings_log=str(log))
+
+    assert s.handle(request(k))[0] == 200
+    before = log.read_bytes()
+
+    def fail():
+        raise OSError("cannot create pending marker")
+
+    monkeypatch.setattr(
+        s, "_begin_findings_transaction", fail
+    )
+
+    status, answer = s.handle(
+        request(k, packet(nonce="cd" * 16))
+    )
+
+    assert status == 502
+    assert "signature" not in answer
+    assert "attestation" not in answer
+    assert s.findings_blocked
+    assert log.read_bytes() == before
+
+
+def test_audit_pending_removal_failure_blocks_restart(
+    k, tmp_path, monkeypatch
+):
+    log = tmp_path / "findings.jsonl"
+    pending = tmp_path / "findings.jsonl.pending"
+    s = signer(k, Reasoner(), findings_log=str(log))
+
+    def fail():
+        raise OSError("cannot remove pending marker")
+
+    monkeypatch.setattr(
+        s, "_finish_findings_transaction", fail
+    )
+
+    status, answer = s.handle(request(k))
+
+    assert status == 502
+    assert "signature" not in answer
+    assert "attestation" not in answer
+    assert pending.exists()
+    assert s.findings_blocked
+
+    before = log.read_bytes()
+    assert json.loads(before)["verdict"] == "APPROVE"
+
+    reasoner = Reasoner()
+    restarted = signer(k, reasoner, findings_log=str(log))
+
+    status, answer = restarted.handle(
+        request(k, packet(nonce="cd" * 16))
+    )
+
+    assert status == 503
+    assert "signature" not in answer
+    assert reasoner.calls == []
+    assert pending.exists()
+    assert log.read_bytes() == before
+
+
+
+@pytest.mark.parametrize("phase", ["begin", "finish"])
+@pytest.mark.parametrize("verdict", ["APPROVE", "REJECT"])
+def test_audit_directory_fsync_failure(
+    k, tmp_path, monkeypatch, phase, verdict
+):
+    log = tmp_path / "findings.jsonl"
+    pending = tmp_path / "findings.jsonl.pending"
+
+    reasoner = Reasoner(verdict=verdict)
+    s = signer(k, reasoner, findings_log=str(log))
+
+    assert s.handle(request(k))[0] == 200
+    before = log.read_bytes()
+
+    real_fsync = os.fsync
+    real_sync_dir = s._sync_findings_directory
+    directory = tmp_path.stat()
+    failures = []
+
+    def broken_fsync(fd):
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (
+            directory.st_dev, directory.st_ino
+        ):
+            failures.append(True)
+            raise OSError("directory fsync failed")
+        return real_fsync(fd)
+
+    def sync_directory():
+        current = "begin" if pending.exists() else "finish"
+        if current != phase:
+            return real_sync_dir()
+
+        with monkeypatch.context() as m:
+            m.setattr(rs.os, "fsync", broken_fsync)
+            return real_sync_dir()
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            s, "_sync_findings_directory", sync_directory
+        )
+        status, answer = s.handle(
+            request(k, packet(nonce="cd" * 16))
+        )
+
+    assert failures == [True]
+    assert status == 502
+    assert "signature" not in answer
+    assert "attestation" not in answer
+    assert s.findings_blocked
+
+    after = log.read_bytes()
+
+    if phase == "begin":
+        assert pending.exists()
+        assert after == before
+    else:
+        assert not pending.exists()
+        assert after.startswith(before)
+        entries = [
+            json.loads(line)
+            for line in after.splitlines()
+        ]
+        assert len(entries) == 2
+        assert entries[-1]["verdict"] == verdict
+
+    calls = len(reasoner.calls)
+
+    status, answer = s.handle(
+        request(k, packet(nonce="ef" * 16))
+    )
+
+    assert status == 503
+    assert "signature" not in answer
+    assert len(reasoner.calls) == calls
+    assert log.read_bytes() == after
+
+    restarted_reasoner = Reasoner()
+    restarted = signer(
+        k, restarted_reasoner, findings_log=str(log)
+    )
+
+    status, answer = restarted.handle(
+        request(k, packet(nonce="12" * 16))
+    )
+
+    if phase == "begin":
+        assert status == 503
+        assert restarted_reasoner.calls == []
+        assert "signature" not in answer
+        assert log.read_bytes() == after
+    else:
+        # The record was fsynced before marker removal.
+        # If removal survived, readiness revalidates and
+        # fsyncs the log and directory before proceeding.
+        assert status == 200
+        assert len(restarted_reasoner.calls) == 1
+        assert log.read_bytes().startswith(after)
+
+
+
+@pytest.mark.parametrize("verdict", ["APPROVE", "REJECT"])
+def test_concurrent_audit_rollback_failure_blocks_signing(
+    k, tmp_path, monkeypatch, verdict
+):
+    log = tmp_path / "findings.jsonl"
+    pending = tmp_path / "findings.jsonl.pending"
+
+    both_reviewing = threading.Barrier(2)
+    failed_record = threading.Event()
+
+    class ConcurrentReasoner(Reasoner):
+        def __call__(self, body):
+            result = super().__call__(body)
+            both_reviewing.wait(timeout=15)
+
+            if threading.current_thread().name == "second":
+                assert failed_record.wait(timeout=15)
+
+            return result
+
+    reasoner = ConcurrentReasoner(verdict=verdict)
+    s = signer(k, reasoner, findings_log=str(log))
+
+    log.touch(mode=0o600)
+    inode = log.stat().st_ino
+
+    real_write = rs._write_all
+    real_truncate = os.ftruncate
+    failures = []
+    results = {}
+    errors = []
+
+    def torn(fd, data):
+        if os.fstat(fd).st_ino == inode:
+            failures.append(True)
+            os.write(fd, data[:5])
+            raise OSError("audit write failed")
+
+        return real_write(fd, data)
+
+    def broken_truncate(fd, size):
+        if os.fstat(fd).st_ino == inode:
+            raise OSError("audit rollback failed")
+
+        return real_truncate(fd, size)
+
+    requests = {
+        "first": request(k, packet(nonce="ab" * 16)),
+        "second": request(k, packet(nonce="cd" * 16)),
+    }
+
+    def run(name):
+        try:
+            results[name] = s.handle(requests[name])
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            if name == "first":
+                failed_record.set()
+
+    with monkeypatch.context() as m:
+        m.setattr(rs, "_write_all", torn)
+        m.setattr(rs.os, "ftruncate", broken_truncate)
+
+        threads = [
+            threading.Thread(
+                target=run,
+                args=(name,),
+                name=name,
+                daemon=True,
+            )
+            for name in ("first", "second")
+        ]
+
+        for thread in threads:
+            thread.start()
+
+        for thread in threads:
+            thread.join(timeout=30)
+
+        assert not any(t.is_alive() for t in threads)
+
+    assert not errors
+    assert len(reasoner.calls) == 2
+    assert set(results) == {"first", "second"}
+    assert failures == [True]
+
+    for status, answer in results.values():
+        assert status == 502
+        assert "signature" not in answer
+        assert "attestation" not in answer
+
+    assert s.findings_blocked
+    assert pending.exists()
+    assert len(log.read_bytes()) == 5
+
+    calls = len(reasoner.calls)
+
+    status, answer = s.handle(
+        request(k, packet(nonce="ef" * 16))
+    )
+
+    assert status == 503
+    assert "signature" not in answer
+    assert len(reasoner.calls) == calls
+    assert len(log.read_bytes()) == 5

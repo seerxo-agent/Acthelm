@@ -319,6 +319,65 @@ join and sign a new file the same way. Earlier records open
 only with the earlier key: keep it for as long as the records
 are kept. If a new file is unusable the signer answers 503 and reviews nothing.
 
+### Durable audit transactions
+
+Before appending a findings record, the signer validates
+the existing JSONL framing under an exclusive file lock.
+
+The signer creates findings.jsonl.pending with exclusive
+creation and private permissions, fsyncs the marker and
+its parent directory, then appends and fsyncs the record.
+
+Only after durable record persistence may it remove the
+marker and fsync the directory. A valid verdict is signed
+only after this transaction succeeds.
+
+If appending fails, rollback must truncate the log to its
+original length and fsync it before clearing the marker.
+An unproven rollback leaves the marker in place and blocks
+further verdicts in the current process.
+
+An existing pending marker also blocks readiness after
+restart, even when the findings log appears well formed.
+
+If marker removal succeeds but directory fsync fails,
+the current process refuses further reviews. After restart,
+a surviving marker blocks readiness; an absent marker
+permits normal validation of the previously fsynced log.
+
+Record persistence and signing are serialized within the
+signer process. Production also requires the existing
+exclusive nonce-store ownership lock.
+
+Historical JSONL records are not rewritten. Framing
+validation accepts existing JSON objects without claiming
+that every historical record satisfies the V2 audit schema.
+
+### Interrupted audit transaction recovery
+
+An unexplained pending marker is an unresolved audit
+transaction, not a temporary nonce initialization delay.
+
+Keep release scheduling fenced. Stop review activity
+before collecting evidence. Preserve the findings log,
+pending marker, nonce store and relevant gateway state.
+
+Do not automatically remove the marker, truncate the log,
+restore older state or retry a rejected candidate.
+
+The founder must establish the actual persisted state and
+authorize a separately reviewed recovery procedure before
+review activity resumes.
+
+These guarantees assume trustworthy persistent storage
+and exclusive signer ownership. They do not authenticate
+the entire audit history or detect arbitrary deletion,
+replacement or storage rollback.
+
+Validation scans the existing findings log. Its cost grows
+with retained history; automated log rotation is not
+introduced by this change.
+
 ### Operator inspection
 
 Copy the log off the server, then on the operator's machine:

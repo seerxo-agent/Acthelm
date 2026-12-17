@@ -183,8 +183,9 @@ class Signer:
         self.clock_floor: float | None = None
         self.nonces_loaded = self.nonce_store is None
         self.nonce_owner: int | None = None          # held for the process lifetime: one signer per store
+        self.findings_blocked = False
         self.lock = threading.Lock()
-        self.log_lock = threading.Lock()   # one record at a time: a failed write's truncate must not cut another
+        self.log_lock = threading.RLock()   # one record at a time: a failed write's truncate must not cut another
 
     def key_ready(self) -> str | None:
         """Why the key must not be used, or None. Only a private regular file owned by this uid counts."""
@@ -196,14 +197,12 @@ class Signer:
             return "review signing key must be a regular file owned by the signer with mode 0600 or 0400"
         if not self.requester_key:
             return "gateway requester key is not installed"
-        if self.require_findings_log:
-            if self.findings_log is None:
-                return "the review findings log is not configured: verdicts would go unrecorded"
-            fd = self._open_log()                    # before the model is asked: a 503 is retried, never final
-            if fd is None:
-                return "the review findings log cannot be written safely (missing directory, owner, mode or link)"
-            os.close(fd)
+        if self.require_findings_log and self.findings_log is None:
+            return "the review findings log is not configured: verdicts would go unrecorded"
         if self.findings_log is not None:
+            with self.log_lock:
+                if not self._findings_ready():
+                    return "the review findings log cannot be verified safely"
             recipient = audit_recipient(*self.audit)
             if recipient is None:
                 return "no founder-signed, currently valid audit recipients (founder and operator): answers could not be sealed"
@@ -346,6 +345,87 @@ class Signer:
                 return None
         return fd
 
+    def _validate_findings(self, fd: int) -> bool:
+        """Check JSONL framing without rewriting historical V1 or V2 records."""
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), "rb") as stream:
+                for raw in stream:
+                    if not raw.endswith(b"\n"):
+                        return False
+                    if not isinstance(json.loads(raw), dict):
+                        return False
+            os.fsync(fd)
+            dfd = os.open(
+                self.findings_log.parent,
+                os.O_RDONLY | os.O_DIRECTORY,
+            )
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+            return True
+        except (OSError, ValueError, RecursionError):
+            return False
+
+    def _findings_pending(self) -> Path:
+        return self.findings_log.with_name(
+            self.findings_log.name + ".pending"
+        )
+
+    def _findings_pending_exists(self) -> bool:
+        try:
+            self._findings_pending().lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
+
+    def _sync_findings_directory(self) -> None:
+        fd = os.open(
+            self.findings_log.parent,
+            os.O_RDONLY | os.O_DIRECTORY,
+        )
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _begin_findings_transaction(self) -> None:
+        fd = os.open(
+            self._findings_pending(),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            _write_all(fd, b"audit transaction pending\\n")
+        finally:
+            os.close(fd)
+        self._sync_findings_directory()
+
+    def _finish_findings_transaction(self) -> None:
+        self._findings_pending().unlink()
+        self._sync_findings_directory()
+
+    def _findings_ready(self) -> bool:
+        """Called under log_lock; never repair or discard audit evidence."""
+        if self.findings_blocked:
+            return False
+        fd = self._open_log(self.findings_log, os.O_RDWR)
+        if fd is None:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if self._findings_pending_exists():
+                return False
+            return self._validate_findings(fd)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
     def handle(self, body) -> tuple[int, dict]:
         problem = self.key_ready()
         if problem:
@@ -429,9 +509,10 @@ class Signer:
             return 502, {"error": "reviewer gave no valid verdict for this packet; nothing signed"
                                   + ("" if kept else "; the invalid answer could not be recorded")}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
-        if not self.record(packet, att, output, result.get("model")):
-            return 502, {"error": "the review record could not be written; nothing signed"}
-        return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
+        with self.log_lock:
+            if not self.record(packet, att, output, result.get("model")):
+                return 502, {"error": "the review record could not be written; nothing signed"}
+            return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
 
     def record(self, packet: dict, att: dict, output: dict, model=None) -> bool:
         """Persist the audit record before signing: metadata in plaintext (for an approval, its whole answer), any
@@ -524,11 +605,21 @@ class Signer:
         return recorded and (invalid or not seal_failed)
 
     def _append(self, entry: dict, path: Path | None = None) -> bool:
-        fd = self._open_log(path)
+        is_findings = path is None
+        if is_findings and self.findings_blocked:
+            return False
+        fd = self._open_log(
+            path, os.O_RDWR if is_findings else os.O_WRONLY
+        )
         if fd is None:
             return False
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            if is_findings:
+                if self._findings_pending_exists():
+                    return False
+                if not self._validate_findings(fd):
+                    return False
             start = os.fstat(fd).st_size
             data = (json.dumps(entry, sort_keys=True) + "\n").encode()
 
@@ -538,18 +629,39 @@ class Signer:
                 if start + len(data) > MAX_NONCE_STORE_BYTES:
                     return self._compact_nonces(entry)
 
+            if is_findings:
+                try:
+                    self._begin_findings_transaction()
+                except OSError:
+                    self.findings_blocked = True
+                    return False
+
             try:
                 _write_all(fd, data)
             except OSError:
                 try:
                     os.ftruncate(fd, start)
                     os.fsync(fd)
+                    if is_findings:
+                        self._finish_findings_transaction()
                 except OSError:
                     if path is not None and path == self.nonce_store:
                         # The rollback is unproven: reload the store before its next use. A partial line left behind
                         # makes the load, and so every later request, refuse (503) until an operator repairs it.
                         self.nonces_loaded = False
+                    elif is_findings:
+                        # An unproven rollback must never authorize
+                        # another verdict in this signer process.
+                        self.findings_blocked = True
                 raise
+
+            if is_findings:
+                try:
+                    self._finish_findings_transaction()
+                except OSError:
+                    self.findings_blocked = True
+                    return False
+
             return True
         except OSError:
             return False
@@ -616,7 +728,10 @@ MAX_NONCE_STORE_BYTES = 1 << 20
 
 def _write_all(fd: int, data: bytes) -> None:
     while data:                                               # a short write is retried until all of it is written
-        data = data[os.write(fd, data):]
+        written = os.write(fd, data)
+        if written <= 0:
+            raise OSError("write made no progress")
+        data = data[written:]
     os.fsync(fd)
 
 
