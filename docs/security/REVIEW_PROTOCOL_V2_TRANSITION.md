@@ -193,6 +193,32 @@ rejection keeps every reason. A reasoner response over
 signed, and its first MAX_ANSWER bytes are sealed into the
 log like any invalid answer's, marked INVALID.
 
+Malformed JSON, invalid UTF-8, non-finite numbers, duplicate
+JSON keys and nesting deeper than 64 levels are refused.
+Non-200 responses and invalid HTTP framing are also refused.
+Redirects and environment-configured proxies are disabled.
+
+Malformed or interrupted responses retain the bounded body
+bytes returned to the application. Oversized responses retain
+the first MAX_ANSWER bytes. The encrypted representation
+contains response_error, encoding, response_bytes,
+response_sha256 and response_base64.
+
+The Base64 representation is lossless, including invalid
+UTF-8. It is sealed, not written as plaintext audit metadata.
+
+The application reads at most MAX_ANSWER + 1 body bytes,
+in chunks of at most 65,536 bytes. This does not bound all
+HTTP library buffering or total process memory.
+
+The HTTP timeout is a socket-operation timeout, not a strict
+end-to-end deadline. Bytes not delivered by the HTTP library
+cannot be recovered. A transport failure before a response
+is obtained remains unsigned without a retained answer.
+
+These limits do not claim complete retention of arbitrary
+network failures or an absolute wall-clock execution bound.
+
 A finding must name a path diff_paths resolves. A file whose
 name Git had to quote in the diff header (unusual characters)
 resolves to no path, so a finding citing it makes the answer
@@ -379,6 +405,11 @@ with retained history; automated log rotation is not
 introduced by this change.
 
 ### Operator inspection
+
+For a mixed historical V1 and V2 log, follow
+[AUDIT_V1_COMPATIBILITY.md](AUDIT_V1_COMPATIBILITY.md)
+and supply the authenticated historical boundary and trusted
+transition identity. The command below is for V2-only logs.
 
 Copy the log off the server, then on the operator's machine:
 

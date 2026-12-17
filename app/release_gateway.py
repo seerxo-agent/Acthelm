@@ -814,7 +814,7 @@ def valid_review_output(output, packet: dict) -> bool:
             and isinstance(output["findings"], list)):
         return False
     findings = output["findings"]
-    if not all(isinstance(f, dict) and set(f) == FINDING_FIELDS and f["kind"] in FINDING_KINDS
+    if not all(isinstance(f, dict) and set(f) == FINDING_FIELDS and isinstance(f["kind"], str) and f["kind"] in FINDING_KINDS
                and isinstance(f["reason_code"], str) and f["reason_code"] in REASON_CODES[f["kind"]]
                and isinstance(f["path"], str) and _int(f["line"]) and f["line"] >= 0
                and isinstance(f["claim"], str) and f["claim"].strip() and len(f["claim"]) <= MAX_CLAIM_CHARS

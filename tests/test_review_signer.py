@@ -1298,18 +1298,32 @@ def test_unknown_format_secret_never_in_log(k, tmp_path):
         assert recovered(k, json.loads(raw.splitlines()[-1]))["findings"] == findings
 
 
-def test_oversized_response_is_no_answer(monkeypatch):
+@pytest.mark.parametrize("extra", [1, 65536, 9000000])
+def test_oversized_response_is_bounded(monkeypatch, extra):
     import io
-    read = []
+
+    payload = b"x" * (rs.MAX_ANSWER + extra)
+    reads = []
 
     class Response(io.BytesIO):
         def read(self, n=-1):
-            read.append(super().read(n))
-            return read[-1]
-    monkeypatch.setattr(rs.urllib.request, "urlopen", lambda *a, **kw: Response(b" " * (rs.MAX_ANSWER + 9)))
-    with pytest.raises(ValueError, match="too large"):
+            assert 0 < n <= 65536
+            chunk = super().read(n)
+            reads.append(len(chunk))
+            return chunk
+
+    monkeypatch.setattr(
+        rs,
+        "open_reasoner_response",
+        lambda *a, **kw: Response(payload),
+    )
+
+    with pytest.raises(rs.AnswerTooLarge) as error:
         rs.reasoner_ask("http://reasoner")({})
-    assert len(read[0]) == rs.MAX_ANSWER + 1                      # never read without a bound
+
+    assert sum(reads) == rs.MAX_ANSWER + 1
+    assert error.value.prefix == payload[:rs.MAX_ANSWER]
+
 
 
 def test_an_invalid_entry_carries_no_finding_metadata(k, tmp_path):
@@ -2512,3 +2526,354 @@ def test_concurrent_audit_rollback_failure_blocks_signing(
     assert "signature" not in answer
     assert len(reasoner.calls) == calls
     assert len(log.read_bytes()) == 5
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"verdict":"REJECT","findings":["PRIVATE_SOURCE_SENTINEL"',
+    b"\xff\xfe\x00PRIVATE_SOURCE_SENTINEL",
+    b"",
+    pytest.param(
+        b'{"nested": [[1, 2], [3, 4]',
+        id="unterminated-nested-json",
+    ),
+])
+def test_malformed_http_response_is_retained_exactly(
+    k, tmp_path, monkeypatch, raw
+):
+    import base64
+    import io
+
+    monkeypatch.setattr(
+        rs, "open_reasoner_response",
+        lambda *a, **kw: bounded_http_fixture(raw),
+    )
+
+    log = tmp_path / "findings.jsonl"
+
+    s = signer(
+        k,
+        rs.reasoner_ask("http://reasoner"),
+        findings_log=str(log),
+    )
+
+    status, answer = s.handle(request(k))
+
+    assert status == 502
+    assert "signature" not in answer
+    assert "attestation" not in answer
+    assert "malformed" in answer["error"]
+
+    entry = json.loads(log.read_text())
+
+    assert entry["verdict"] == "INVALID"
+    assert entry["packet_sha256"] is None
+    assert entry["findings"] == ["invalid_review_output"]
+
+    retained = recovered(k, entry)
+
+    assert retained["response_error"] == "malformed_response"
+    assert retained["encoding"] == "base64"
+    assert retained["response_bytes"] == len(raw)
+    assert retained["response_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert base64.b64decode(retained["response_base64"]) == raw
+
+    assert "PRIVATE_SOURCE_SENTINEL" not in log.read_text()
+    assert "PRIVATE_SOURCE_SENTINEL" not in json.dumps(answer)
+
+
+@pytest.mark.parametrize("value", [
+    None, False, 123, "PRIVATE_SOURCE_SENTINEL",
+    ["PRIVATE_SOURCE_SENTINEL"],
+])
+def test_invalid_response_envelope_is_retained(
+    k, tmp_path, monkeypatch, value
+):
+    import io
+
+    monkeypatch.setattr(
+        rs, "open_reasoner_response",
+        lambda *a, **kw: bounded_http_fixture(json.dumps(value).encode()),
+    )
+
+    log = tmp_path / "findings.jsonl"
+
+    status, answer = signer(
+        k,
+        rs.reasoner_ask("http://reasoner"),
+        findings_log=str(log),
+    ).handle(request(k))
+
+    assert status == 502
+    assert "signature" not in answer
+    assert "attestation" not in answer
+
+    entry = json.loads(log.read_text())
+
+    assert entry["verdict"] == "INVALID"
+    assert recovered(k, entry) == {
+        "invalid_response_envelope": value
+    }
+
+    assert "PRIVATE_SOURCE_SENTINEL" not in log.read_text()
+
+
+def test_malformed_response_seal_failure(
+    k, tmp_path, monkeypatch
+):
+    raw = b"\xffPRIVATE_SOURCE_SENTINEL"
+    log = tmp_path / "findings.jsonl"
+
+    def ask(body):
+        raise rs.MalformedAnswer(raw)
+
+    def fail(*args):
+        raise rs.SealFailed("synthetic failure")
+
+    s = signer(k, ask, findings_log=str(log))
+
+    monkeypatch.setattr(s, "key_ready", lambda: None)
+    monkeypatch.setattr(rs, "seal_answer", fail)
+
+    status, answer = s.handle(request(k))
+
+    assert status == 502
+    assert "signature" not in answer
+    assert "attestation" not in answer
+
+    entry = json.loads(log.read_text())
+
+    assert entry["verdict"] == "INVALID"
+    assert entry["finding_claims_cms"] is None
+    assert "answer_not_sealed" in entry["findings"]
+
+    plain = json.dumps(
+        rs.raw_answer(raw, "malformed_response")
+    ).encode()
+
+    assert entry["answer_sha256"] == hashlib.sha256(plain).hexdigest()
+    assert entry["answer_bytes"] == len(plain)
+    assert "PRIVATE_SOURCE_SENTINEL" not in log.read_text()
+
+
+def test_malformed_response_audit_write_failure(
+    k, tmp_path, monkeypatch
+):
+    def ask(body):
+        raise rs.MalformedAnswer(b"PRIVATE_SOURCE_SENTINEL")
+
+    s = signer(
+        k, ask,
+        findings_log=str(tmp_path / "findings.jsonl"),
+    )
+
+    monkeypatch.setattr(s, "_append", lambda *a, **kw: False)
+
+    status, answer = s.handle(request(k))
+
+    assert status == 502
+    assert "signature" not in answer
+    assert "attestation" not in answer
+    assert "could not be recorded" in answer["error"]
+
+
+def test_oversized_binary_prefix_is_retained_exactly(k, tmp_path):
+    import base64
+
+    raw = b"\xff\x00PRIVATE_SOURCE_SENTINEL"
+    log = tmp_path / "findings.jsonl"
+
+    def ask(body):
+        raise rs.AnswerTooLarge(raw)
+
+    status, answer = signer(
+        k, ask, findings_log=str(log)
+    ).handle(request(k))
+
+    assert status == 502
+    assert "signature" not in answer
+
+    entry = json.loads(log.read_text())
+    retained = recovered(k, entry)
+
+    assert entry["verdict"] == "INVALID"
+    assert retained["response_error"] == "response_too_large_prefix"
+    assert base64.b64decode(retained["response_base64"]) == raw
+    assert retained["response_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert "PRIVATE_SOURCE_SENTINEL" not in log.read_text()
+
+
+def test_transport_failure_remains_unsigned(k, tmp_path):
+    log = tmp_path / "findings.jsonl"
+
+    def ask(body):
+        raise TimeoutError("PRIVATE_SOURCE_SENTINEL")
+
+    status, answer = signer(
+        k, ask, findings_log=str(log)
+    ).handle(request(k))
+
+    assert status == 502
+    assert "unreachable" in answer["error"]
+    assert "signature" not in answer
+    assert "attestation" not in answer
+    assert "PRIVATE_SOURCE_SENTINEL" not in json.dumps(answer)
+    assert not log.exists() or not log.read_bytes()
+
+
+def test_parser_recursion_error_retains_original_bytes(monkeypatch):
+    import io
+
+    raw = b'{"synthetic": "parser-depth-failure"}'
+
+    monkeypatch.setattr(
+        rs,
+        "open_reasoner_response",
+        lambda *a, **kw: bounded_http_fixture(raw),
+    )
+
+    def fail(*args, **kwargs):
+        raise RecursionError("synthetic parser depth failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rs.json, "loads", fail)
+
+        with pytest.raises(rs.MalformedAnswer) as caught:
+            rs.reasoner_ask("http://reasoner")({})
+
+    assert caught.value.raw == raw
+
+
+def bounded_http_fixture(raw):
+    import io
+    from email.message import Message
+
+    response = io.BytesIO(raw)
+    response.status = 200
+    response.headers = Message()
+    response.headers["Content-Length"] = str(len(raw))
+    return response
+
+
+@pytest.mark.parametrize("http_status,raw,extra,reason", [
+    (
+        200,
+        b'{"verdict":"REJECT","claim":"PRIVATE_SOURCE_SENTINEL"',
+        0,
+        "malformed_response",
+    ),
+    (
+        200,
+        b'{"output":"\\xffPRIVATE_SOURCE_SENTINEL"}',
+        0,
+        "malformed_response",
+    ),
+    (
+        500,
+        b'{"verdict":"APPROVE","claim":"PRIVATE_SOURCE_SENTINEL"}',
+        0,
+        "http_error_response",
+    ),
+    (
+        200,
+        b'{"verdict":"REJECT","claim":"PRIVATE_SOURCE_SENTINEL"}',
+        100,
+        "incomplete_http_response",
+    ),
+    (
+        200,
+        b'{"output":null,"output":"PRIVATE_SOURCE_SENTINEL"}',
+        0,
+        "malformed_response",
+    ),
+    (
+        200,
+        b"[" * 65 + b"0" + b"]" * 65,
+        0,
+        "malformed_response",
+    ),
+])
+def test_real_http_invalid_answer_cms_retention(
+    k, tmp_path, http_status, raw, extra, reason
+):
+    import base64
+    import threading
+    from http.server import (
+        BaseHTTPRequestHandler,
+        ThreadingHTTPServer,
+    )
+
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def do_POST(self):
+            calls.append(self.path)
+            self.rfile.read(int(self.headers["Content-Length"]))
+
+            self.send_response(http_status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header(
+                "Content-Length", str(len(raw) + extra)
+            )
+            self.end_headers()
+            self.wfile.write(raw)
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        daemon=True,
+    )
+    thread.start()
+
+    log = tmp_path / "findings.jsonl"
+
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+
+        status, answer = signer(
+            k,
+            rs.reasoner_ask(url),
+            findings_log=str(log),
+        ).handle(request(k))
+
+        assert calls == ["/run"]
+        assert status == 502
+        assert "signature" not in answer
+        assert "attestation" not in answer
+
+        stored = log.read_text()
+        entry = json.loads(stored)
+
+        assert entry["verdict"] == "INVALID"
+        assert entry["packet_sha256"] is None
+        assert entry["findings"] == ["invalid_review_output"]
+        assert entry["finding_claims_cms"]
+
+        retained = recovered(k, entry)
+
+        assert retained["response_error"] == reason
+        assert retained["encoding"] == "base64"
+        assert retained["response_bytes"] == len(raw)
+        assert retained["response_sha256"] == (
+            hashlib.sha256(raw).hexdigest()
+        )
+
+        assert base64.b64decode(
+            retained["response_base64"], validate=True
+        ) == raw
+
+        assert "PRIVATE_SOURCE_SENTINEL" not in stored
+        assert "PRIVATE_SOURCE_SENTINEL" not in json.dumps(answer)
+
+        assert not log.with_name(log.name + ".pending").exists()
+
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()

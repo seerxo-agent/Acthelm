@@ -44,8 +44,10 @@ process on the same store refuses every request (503).
 
 Usage (container): python -m app.review_signer
 """
+import base64
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import socketserver
@@ -54,6 +56,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
@@ -77,6 +80,79 @@ NS_AUDIT_RECIPIENT = "acthelm-review-audit-recipient-v1"
 OPENSSL = "/usr/bin/openssl"          # the pinned Debian openssl in the signer image (Dockerfile review-signer)
 OPENSSL_TIMEOUT_S = 30
 MIN_RECIPIENTS = 2
+MAX_RESPONSE_JSON_DEPTH = 64
+
+
+class MalformedAnswer(ValueError):
+    """A bounded response was received but could not be decoded."""
+
+    def __init__(self, raw: bytes, reason="malformed_response"):
+        super().__init__("malformed reviewer response")
+        self.raw = raw
+        self.reason = reason
+
+
+def strict_response_json(data: bytes):
+    """Bound nesting before parsing and reject ambiguous JSON."""
+    text = data.decode("utf-8")
+    depth = 0
+    quoted = False
+    escaped = False
+
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_RESPONSE_JSON_DEPTH:
+                raise ValueError("response nesting limit exceeded")
+        elif char in "]}":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("invalid response nesting")
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(value):
+        raise ValueError("non-finite JSON constant")
+
+    def finite_float(value):
+        import math
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite JSON number")
+        return number
+
+    return json.loads(
+        text,
+        object_pairs_hook=unique_object,
+        parse_constant=reject_constant,
+        parse_float=finite_float,
+    )
+
+
+def raw_answer(data: bytes, reason: str) -> dict:
+    """Lossless representation for encrypted audit retention only."""
+    return {
+        "response_error": reason,
+        "encoding": "base64",
+        "response_bytes": len(data),
+        "response_sha256": hashlib.sha256(data).hexdigest(),
+        "response_base64": base64.b64encode(data).decode("ascii"),
+    }
 
 
 class AnswerTooLarge(ValueError):
@@ -490,9 +566,22 @@ class Signer:
         except AnswerTooLarge as error:   # an answer, though not a usable one: recorded (its prefix sealed), never signed
             kept = self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
                                         "verdict": "INVALID", "packet_sha256": None},
-                               {"response_too_large": True, "prefix": error.prefix.decode("utf-8", "replace")}, None)
+                               raw_answer(error.prefix, "response_too_large_prefix"), None)
             return 502, {"error": "the reviewer's answer is too large; nothing signed"
                                   + ("" if kept else "; the answer could not be recorded")}
+        except MalformedAnswer as error:
+            kept = self.record(
+                packet,
+                {"issued_at": self.clock().isoformat(),
+                 "reviewer": self.reviewer_id,
+                 "verdict": "INVALID", "packet_sha256": None},
+                raw_answer(error.raw, error.reason),
+                None,
+            )
+            return 502, {
+                "error": "malformed reviewer response; nothing signed"
+                + ("" if kept else "; the invalid answer could not be recorded")
+            }
         except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
@@ -501,7 +590,11 @@ class Signer:
               and result.get("provider") == self.provider         # the answer comes from the reviewer's own CLI
               # run with the model and effort this file fixes (the reasoner echoes the flags it gave the CLI)
               and result.get("model") == rg.REVIEW_MODEL and result.get("effort") == rg.REVIEW_EFFORT)
-        answer = result.get("output") if isinstance(result, dict) else None   # kept, sealed, even when not accepted
+        answer = (
+            result.get("output")
+            if isinstance(result, dict) and "output" in result
+            else {"invalid_response_envelope": result}
+        )   # kept, sealed, even when not accepted
         output = answer if ok else None
         if not rg.valid_review_output(output, packet):
             kept = self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
@@ -746,15 +839,103 @@ def _stamp(value) -> bool:
         return False
 
 
+class NoReviewRedirect(urllib.request.HTTPRedirectHandler):
+    """A review request must never be forwarded to another endpoint."""
+
+    def redirect_request(
+        self, req, fp, code, msg, headers, newurl
+    ):
+        return None
+
+
+def open_reasoner_response(request, timeout):
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        NoReviewRedirect(),
+    )
+    return opener.open(request, timeout=timeout)
+
+
 def reasoner_ask(url: str):
     def ask(body: dict) -> dict:
         req = urllib.request.Request(url.rstrip("/") + "/run", data=rg.encode_reasoner_request(body), method="POST",
                                      headers={"content-type": "application/json"})
-        with urllib.request.urlopen(req, timeout=REVIEW_TIMEOUT_S + 60) as resp:
-            data = resp.read(MAX_ANSWER + 1)
+        try:
+            response = open_reasoner_response(
+                req, timeout=REVIEW_TIMEOUT_S + 60
+            )
+        except urllib.error.HTTPError as error:
+            response = error
+
+        with response as resp:
+            status = getattr(resp, "status", 200)
+            headers = getattr(resp, "headers", {})
+            data = bytearray()
+
+            try:
+                while len(data) <= MAX_ANSWER:
+                    chunk = resp.read(
+                        min(65536, MAX_ANSWER + 1 - len(data))
+                    )
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+            except http.client.IncompleteRead as error:
+                data.extend(
+                    error.partial[:MAX_ANSWER + 1 - len(data)]
+                )
+                raise MalformedAnswer(
+                    bytes(data[:MAX_ANSWER]),
+                    "incomplete_http_response",
+                ) from None
+            except (OSError, http.client.HTTPException):
+                raise MalformedAnswer(
+                    bytes(data[:MAX_ANSWER]),
+                    "interrupted_http_response",
+                ) from None
+
             if len(data) > MAX_ANSWER:
-                raise AnswerTooLarge(data[:MAX_ANSWER])
-            return json.loads(data)
+                raise AnswerTooLarge(bytes(data[:MAX_ANSWER]))
+
+            raw = bytes(data)
+
+            if status != 200:
+                raise MalformedAnswer(
+                    raw, "http_error_response"
+                )
+
+            lengths = headers.get_all("Content-Length", [])
+            transfers = headers.get_all("Transfer-Encoding", [])
+            encodings = headers.get_all("Content-Encoding", [])
+
+            if transfers or encodings or len(lengths) != 1:
+                raise MalformedAnswer(
+                    raw, "invalid_http_framing"
+                )
+
+            length = lengths[0]
+
+            if not length.isascii() or not length.isdecimal():
+                raise MalformedAnswer(
+                    raw, "invalid_content_length"
+                )
+
+            try:
+                expected = int(length)
+            except ValueError:
+                raise MalformedAnswer(
+                    raw, "invalid_content_length"
+                ) from None
+
+            if expected != len(raw):
+                raise MalformedAnswer(
+                    raw, "incomplete_http_response"
+                )
+
+            try:
+                return strict_response_json(raw)
+            except (ValueError, RecursionError):
+                raise MalformedAnswer(raw) from None
     return ask
 
 
