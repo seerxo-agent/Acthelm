@@ -1045,36 +1045,27 @@ def test_a_failed_audit_fs_4cb4b0239e(k, tmp_path, monkeypatch, verdict):
 
 
 def test_concurrent_record_b324374b59(k, tmp_path, monkeypatch):
-    """Two verdicts recorded at once: one write fails half-way and truncates back; the other, written meanwhile,
-    must survive whole (the log is serialised; model calls stay parallel)."""
+    """A record write fails half-way and truncates back; the next review (one runs at a time, see
+    test_concurrent_review_refused) is recorded whole, not cut by the failure."""
     log = tmp_path / "findings.jsonl"
     log.write_text(""); log.chmod(0o600)
     inode, real_write = log.stat().st_ino, os.write
-    first_half_written, failer = threading.Event(), {}
+    failing = {"on": True}
     def faulty(fd, data):
         try:
             is_log = os.fstat(fd).st_ino == inode
         except OSError:
             is_log = False
-        if is_log and failer.get("thread") == threading.get_ident():
+        if is_log and failing["on"]:
+            failing["on"] = False
             real_write(fd, data[: len(data) // 2])
-            first_half_written.set()
-            time.sleep(0.3)                                  # the other record gets every chance to interleave
             raise OSError(28, "No space left on device")
         return real_write(fd, data)
     monkeypatch.setattr(rs.os, "write", faulty)
     s = signer(k, Reasoner(), findings_log=str(log))
-    reqs = [request(k, packet(nonce=n * 16)) for n in ("ab", "cd")]
-    results = {}
-    def failing():
-        failer["thread"] = threading.get_ident()
-        results["a"] = s.handle(reqs[0])[0]
-    def succeeding():
-        first_half_written.wait(2)
-        results["b"] = s.handle(reqs[1])[0]
-    threads = [threading.Thread(target=failing), threading.Thread(target=succeeding)]
-    [t.start() for t in threads]; [t.join(10) for t in threads]
-    assert results == {"a": 502, "b": 200}
+    assert s.handle(request(k, packet(nonce="ab" * 16)))[0] == 502
+    assert log.read_text() == ""
+    assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 200
     lines = log.read_text().splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["nonce"] == "cd" * 16   # whole, and not cut by the failure
 
@@ -1521,11 +1512,13 @@ def test_new_log_unsynced__d32862601d(k, tmp_path, monkeypatch):
         if stat.S_ISDIR(os.fstat(fd).st_mode):
             raise OSError("directory fsync failed")
         real(fd)
-    s = signer(k, Reasoner(), findings_log=str(tmp_path / "findings.jsonl"))
+    reasoner = Reasoner()
+    s = signer(k, reasoner, findings_log=str(tmp_path / "findings.jsonl"))
     monkeypatch.setattr(s, "key_ready", lambda: None)
     monkeypatch.setattr(os, "fsync", fsync)
     status, answer = s.handle(request(k))
-    assert status == 502 and "signature" not in answer
+    assert status == 503 and "signature" not in answer
+    assert reasoner.calls == []                       # the audit marker is not durable: the reviewer is not asked
 
 
 @pytest.mark.parametrize("stage", [
@@ -2308,14 +2301,15 @@ def test_audit_pending_cre_02daf303a0(
         s, "_begin_findings_transaction", fail
     )
 
+    calls = len(reasoner.calls)
     status, answer = s.handle(
         request(k, packet(nonce="cd" * 16))
     )
 
-    assert status == 502
+    assert status == 503
     assert "signature" not in answer
     assert "attestation" not in answer
-    assert s.findings_blocked
+    assert len(reasoner.calls) == calls               # no marker, no question: nothing can be lost
     assert log.read_bytes() == before
 
 
@@ -2396,6 +2390,7 @@ def test_audit_directory_fsync_failure(
             m.setattr(rs.os, "fsync", broken_fsync)
             return real_sync_dir()
 
+    calls = len(reasoner.calls)
     with monkeypatch.context() as m:
         m.setattr(
             s, "_sync_findings_directory", sync_directory
@@ -2405,19 +2400,20 @@ def test_audit_directory_fsync_failure(
         )
 
     assert failures == [True]
-    assert status == 502
     assert "signature" not in answer
     assert "attestation" not in answer
-    assert s.findings_blocked
 
     after = log.read_bytes()
 
-    if phase == "begin":
+    if phase == "begin":                              # the marker is not durable: the reviewer is not asked
+        assert status == 503
+        assert len(reasoner.calls) == calls
         assert pending.exists()
         assert after == before
-    else:
-        assert pending.exists() == (verdict == "REJECT")    # an unproven rejection record fails closed
-        assert after.startswith(before)
+    else:                                             # the record is durable, its marker's removal is not
+        assert status == 502
+        assert s.findings_blocked
+        assert len(after) > len(before) and after.startswith(before)
         entries = [
             json.loads(line)
             for line in after.splitlines()
@@ -2445,13 +2441,13 @@ def test_audit_directory_fsync_failure(
         request(k, packet(nonce="12" * 16))
     )
 
-    if phase == "begin" or verdict == "REJECT":
+    if phase == "begin":
         assert status == 503
         assert restarted_reasoner.calls == []
         assert "signature" not in answer
         assert log.read_bytes() == after
     else:
-        # The record was fsynced before marker removal.
+        # The record (approval or rejection) was fsynced before marker removal.
         # If removal survived, readiness revalidates and
         # fsyncs the log and directory before proceeding.
         assert status == 200
@@ -2464,20 +2460,20 @@ def test_audit_directory_fsync_failure(
 def test_concurrent_audit__a18eab89d6(
     k, tmp_path, monkeypatch, verdict
 ):
+    """A torn record whose rollback fails, with a second review arriving while the first is in flight: the second
+    is refused without asking the reviewer, nothing is signed, and the log stays blocked."""
     log = tmp_path / "findings.jsonl"
     pending = tmp_path / "findings.jsonl.pending"
-
-    both_reviewing = threading.Barrier(2)
-    failed_record = threading.Event()
+    results = {}
 
     class ConcurrentReasoner(Reasoner):
         def __call__(self, body):
             result = super().__call__(body)
-            both_reviewing.wait(timeout=15)
-
-            if threading.current_thread().name == "second":
-                assert failed_record.wait(timeout=15)
-
+            if "second" not in results:
+                worker = threading.Thread(
+                    target=lambda: results.setdefault("second", s.handle(request(k, packet(nonce="cd" * 16)))))
+                worker.start()
+                worker.join(15)
             return result
 
     reasoner = ConcurrentReasoner(verdict=verdict)
@@ -2489,8 +2485,6 @@ def test_concurrent_audit__a18eab89d6(
     real_write = rs._write_all
     real_truncate = os.ftruncate
     failures = []
-    results = {}
-    errors = []
 
     def torn(fd, data):
         if os.fstat(fd).st_ino == inode:
@@ -2506,49 +2500,17 @@ def test_concurrent_audit__a18eab89d6(
 
         return real_truncate(fd, size)
 
-    requests = {
-        "first": request(k, packet(nonce="ab" * 16)),
-        "second": request(k, packet(nonce="cd" * 16)),
-    }
-
-    def run(name):
-        try:
-            results[name] = s.handle(requests[name])
-        except BaseException as error:
-            errors.append(error)
-        finally:
-            if name == "first":
-                failed_record.set()
-
     with monkeypatch.context() as m:
         m.setattr(rs, "_write_all", torn)
         m.setattr(rs.os, "ftruncate", broken_truncate)
+        results["first"] = s.handle(request(k, packet(nonce="ab" * 16)))
 
-        threads = [
-            threading.Thread(
-                target=run,
-                args=(name,),
-                name=name,
-                daemon=True,
-            )
-            for name in ("first", "second")
-        ]
-
-        for thread in threads:
-            thread.start()
-
-        for thread in threads:
-            thread.join(timeout=30)
-
-        assert not any(t.is_alive() for t in threads)
-
-    assert not errors
-    assert len(reasoner.calls) == 2
-    assert set(results) == {"first", "second"}
+    assert len(reasoner.calls) == 1
     assert failures == [True]
+    assert results["second"][0] == 503
+    assert results["first"][0] == 502
 
     for status, answer in results.values():
-        assert status == 502
         assert "signature" not in answer
         assert "attestation" not in answer
 
@@ -2556,15 +2518,13 @@ def test_concurrent_audit__a18eab89d6(
     assert pending.exists()
     assert len(log.read_bytes()) == 5
 
-    calls = len(reasoner.calls)
-
     status, answer = s.handle(
         request(k, packet(nonce="ef" * 16))
     )
 
     assert status == 503
     assert "signature" not in answer
-    assert len(reasoner.calls) == calls
+    assert len(reasoner.calls) == 1
     assert len(log.read_bytes()) == 5
 
 
@@ -3018,30 +2978,92 @@ def test_recovery_needs_a_failure(k, tmp_path):
 
 
 def test_concurrent_review_refused(k, tmp_path, monkeypatch):
-    """A rejection whose seal fails while an approval is in flight: the approval is not signed."""
+    """One review at a time: a request arriving while a review is in flight is refused, its reviewer not asked."""
     log = tmp_path / "findings.jsonl"
     s = signer(k, Reasoner(), findings_log=str(log))
     assert s.handle(request(k))[0] == 200
-    gate, rejected = threading.Event(), threading.Event()
-    approve = Reasoner()
+    asked, gate, results = threading.Event(), threading.Event(), {}
+    reject = Reasoner(verdict="REJECT")
 
     def ask(body):
-        if json.loads(body["prompt"][body["prompt"].index('{"kind": "release"'):])["nonce"] == "cd" * 16:
-            out = Reasoner(verdict="REJECT")(body)
-            rejected.set()
-            return out
-        gate.wait(10)                                 # answers only after the failed rejection is recorded
-        return approve(body)
+        asked.set()
+        gate.wait(10)
+        return reject(body)
     s.ask = ask
-    real = rs.seal_answer
-    monkeypatch.setattr(rs, "seal_answer", lambda answer, certs: (_ for _ in ()).throw(rs.SealFailed("x"))
-                        if answer != ["ready"] else real(answer, certs))
-    results = {}
-    t = threading.Thread(target=lambda: results.setdefault("approve", s.handle(request(k, packet(nonce="ef" * 16)))))
+    t = threading.Thread(target=lambda: results.setdefault("first", s.handle(request(k, packet(nonce="cd" * 16)))))
     t.start()
-    results["reject"] = s.handle(request(k, packet(nonce="cd" * 16)))
+    assert asked.wait(10)
+    s.ask = lambda body: pytest.fail("the reviewer was asked during another review")
+    results["second"] = s.handle(request(k, packet(nonce="ef" * 16)))
+    s.ask = ask
     gate.set()
     t.join(20)
-    assert results["reject"][0] == 502 and results["approve"][0] == 502
-    assert "signature" not in results["approve"][1]
+    assert results["second"][0] == 503 and "signature" not in results["second"][1]
+    assert results["first"][0] == 200
     assert [json.loads(l)["verdict"] for l in log.read_text().splitlines()] == ["APPROVE", "REJECT"]
+    assert s.handle(request(k, packet(nonce="ef" * 16)))[0] == 200
+
+
+class _Crash(BaseException):
+    """The process dies: no handler in the signer runs."""
+
+
+@pytest.mark.parametrize("at", ["seal", "record"])
+def test_crash_after_answer(k, tmp_path, monkeypatch, at):
+    """A crash after the reviewer answered and before its record is durable: every later load refuses until the
+    founder's recovery statement."""
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    assert s.handle(request(k))[0] == 200
+    s.ask = Reasoner(verdict="REJECT")
+    with monkeypatch.context() as m:
+        if at == "seal":
+            real = rs.seal_answer
+            m.setattr(rs, "seal_answer", lambda answer, certs: real(answer, certs) if answer == ["ready"]
+                      else (_ for _ in ()).throw(_Crash()))
+        else:
+            m.setattr(s, "record", lambda *a, **kw: (_ for _ in ()).throw(_Crash()))
+        with pytest.raises(_Crash):
+            s.handle(request(k, packet(nonce="cd" * 16)))
+    assert (tmp_path / "findings.jsonl.pending").exists()
+    restarted, reasoner = signer(k, Reasoner(), findings_log=str(log)), Reasoner()
+    restarted.ask = reasoner
+    assert restarted.handle(request(k, packet(nonce="ef" * 16)))[0] == 503
+    assert reasoner.calls == []
+    recovered = signer(k, Reasoner(), findings_log=str(log), audit_recovery=_recovery(k, tmp_path, log))
+    assert recovered.handle(request(k, packet(nonce="12" * 16)))[0] == 200
+
+
+def test_unreachable_reviewer_clears(k, tmp_path):
+    """No answer arrived: nothing can be lost, the marker goes and the next review proceeds."""
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    s.ask = lambda body: (_ for _ in ()).throw(ConnectionError("down"))
+    assert s.handle(request(k))[0] == 502
+    assert not (tmp_path / "findings.jsonl.pending").exists()
+    s.ask = Reasoner()
+    assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 200
+
+
+def test_no_recovery_in_flight(k, tmp_path, monkeypatch):
+    """A recovery statement never clears the marker of a review this process still has in flight."""
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    assert s.handle(request(k))[0] == 200
+    asked, gate, results = threading.Event(), threading.Event(), {}
+
+    def ask(body):
+        asked.set()
+        gate.wait(10)
+        return Reasoner(verdict="REJECT")(body)
+    s.ask = ask
+    t = threading.Thread(target=lambda: results.setdefault("first", s.handle(request(k, packet(nonce="cd" * 16)))))
+    t.start()
+    assert asked.wait(10)
+    s.audit_recovery = _recovery(k, tmp_path, log)    # signed over the log as it is, mid-review
+    assert "in progress" in s.key_ready()
+    assert (tmp_path / "findings.jsonl.pending").exists()
+    assert "audit_recovery" not in log.read_text()
+    gate.set()
+    t.join(20)
+    assert results["first"][0] == 200

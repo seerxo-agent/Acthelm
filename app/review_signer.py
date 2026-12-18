@@ -31,9 +31,12 @@ If a valid verdict cannot be recorded completely, nothing is signed. A rejection
 is recorded as an audit failure with safe metadata, marked answer_not_sealed, and is never signed. Standard
 library only.
 
-Audit failures fail closed, durably. A rejection or invalid answer that cannot be sealed leaves its answer_not_sealed
-record in the log; one that cannot be recorded at all leaves the log's pending marker (or, if even that fails, blocks
-this process). Either refuses every later review (503) across restarts, whatever the recipients become. Only a founder
+Audit failures fail closed, durably. Before the reviewer is asked, the log's pending marker is created and made
+durable (one review at a time; if it cannot be, the reviewer is not asked). It is removed only once nothing the
+reviewer said can be lost: no answer arrived, an approval, or a rejection or invalid answer durably recorded. A
+rejection or invalid answer that cannot be sealed leaves its answer_not_sealed record; one that cannot be recorded,
+or any crash or restart while a review is in flight, leaves the marker. Either refuses every later review (503) across
+restarts, whatever the recipients become. Only a founder
 SSH signature (NS_AUDIT_RECOVERY) over {"action": "resolve-audit-failure", "findings_log_sha256": <sha256 of the
 whole log as it is>}, installed as AUDIT_RECOVERY and AUDIT_RECOVERY + ".sig", ends it: the signer appends the
 statement and signature to the log, where every later load verifies them again against the bytes before them, and
@@ -274,6 +277,8 @@ class Signer:
         self.findings_blocked = False
         self.audit_failure = False                   # the log holds an answer_not_sealed record no recovery follows
         self.audit_recovery = audit_recovery
+        self.reviewing = False                       # this process holds the pending marker for a review in flight
+        self.safe_to_clear = True
         self.lock = threading.Lock()
         self.log_lock = threading.RLock()   # one record at a time: a failed write's truncate must not cut another
 
@@ -291,6 +296,8 @@ class Signer:
             return "the review findings log is not configured: verdicts would go unrecorded"
         if self.findings_log is not None:
             with self.log_lock:
+                if self.reviewing:
+                    return "another review is in progress; the reviewer was not asked; retry"
                 self._apply_audit_recovery()
                 if not self._findings_ready():
                     return "the review findings log cannot be verified safely"
@@ -525,14 +532,32 @@ class Signer:
         finally:
             os.close(fd)
 
-    def _fail_closed(self) -> None:
-        """A rejection or invalid answer could not be recorded: block this process and, through the pending marker,
-        every later one until a founder recovery statement."""
-        self.findings_blocked = True
+    def _begin_review(self) -> str | None:
+        """Called under log_lock. One review at a time: create the pending marker durably, or say why not."""
+        if self.findings_log is None:
+            return None
+        if self.reviewing:
+            return "another review is in progress; the reviewer was not asked; retry"
+        if self.findings_blocked or self._findings_pending_exists():
+            return "the review findings log cannot be verified safely"
         try:
             self._begin_findings_transaction()
-        except OSError:                              # already present, or the volume fails: the process stays blocked
-            pass
+        except OSError:
+            return "the audit marker could not be recorded durably; the reviewer was not asked"
+        self.reviewing = True
+        return None
+
+    def _end_review(self, clear: bool) -> None:
+        """Called under log_lock. Remove the marker only if nothing the reviewer said can have been lost."""
+        if self.findings_log is None or not self.reviewing:
+            return
+        self.reviewing = False
+        if not clear:
+            return                                   # the marker stays: every later load refuses until recovery
+        try:
+            self._finish_findings_transaction()
+        except OSError:
+            self.findings_blocked = True
 
     def _findings_pending(self) -> Path:
         return self.findings_log.with_name(
@@ -613,6 +638,20 @@ class Signer:
                 or not rg.verify(rg.review_request(packet, asked_at), body["request_signature"], self.requester_key,
                                  rg.NS_REVIEW_REQUEST)):
             return 403, {"error": "review requests must be signed by the gateway and recent"}
+        # The audit marker is durable before the nonce is used and the reviewer asked; it is removed only once nothing
+        # the reviewer said can be lost. A crash, or a failed write, in between leaves it: every later load refuses.
+        with self.log_lock:
+            problem = self._begin_review()
+        if problem:
+            return 503, {"error": problem}
+        self.safe_to_clear = True                          # until the reviewer is asked, nothing can be lost
+        try:
+            return self._review(packet, asked_at)
+        finally:
+            with self.log_lock:
+                self._end_review(self.safe_to_clear and not self.findings_blocked)
+
+    def _review(self, packet: dict, asked_at: str) -> tuple[int, dict]:
         with self.lock:                                    # check-and-set atomically under ThreadingMixIn
             if not self.nonces_loaded:
                 return 503, {
@@ -651,6 +690,7 @@ class Signer:
             ]:
                 del self.nonces[old]
             self.nonces[packet["nonce"]] = stamp
+        self.safe_to_clear = False
         try:
             result = self.ask(rg.reasoner_request(packet, self.provider, REVIEW_TIMEOUT_S))
         except AnswerTooLarge as error:   # an answer, though not a usable one: recorded (its prefix sealed), never signed
@@ -672,7 +712,8 @@ class Signer:
                 "error": "malformed reviewer response; nothing signed"
                 + ("" if kept else "; the invalid answer could not be recorded")
             }
-        except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed
+        except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed, nothing received
+            self.safe_to_clear = True
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
         # derive it exactly as ProviderResult.ok does (app/providers.py, keep in step): AVAILABLE and output present.
@@ -694,6 +735,11 @@ class Signer:
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
         with self.log_lock:
             if not self.record(packet, att, output, result.get("model")):
+                if att["verdict"] == "APPROVE":          # an approval carries no claim: nothing is lost
+                    self.safe_to_clear = True
+                return 502, {"error": "the review record could not be written; nothing signed"}
+            self._end_review(True)                   # the audit transaction completes before anything is signed
+            if self.findings_blocked:
                 return 502, {"error": "the review record could not be written; nothing signed"}
             return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
 
@@ -785,8 +831,8 @@ class Signer:
                         entry["answer_verdict"], entry["answer_reasons"] = _allowlisted(output)
         with self.log_lock:
             recorded = self._append(entry)
-            if not recorded and att["verdict"] != "APPROVE":
-                self._fail_closed()
+            # The record (sealed, or marked answer_not_sealed) now carries the answer or its loss; the marker may go.
+            self.safe_to_clear = recorded
         return recorded and (invalid or not seal_failed)
 
     def _append(self, entry: dict, path: Path | None = None) -> bool:
@@ -800,8 +846,9 @@ class Signer:
             return False
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            owned = is_findings and self.reviewing      # the review's marker already covers this write
             if is_findings:
-                if self._findings_pending_exists():
+                if not owned and self._findings_pending_exists():
                     return False
                 if not self._validate_findings(fd) or self.audit_failure:
                     return False
@@ -814,7 +861,7 @@ class Signer:
                 if start + len(data) > MAX_NONCE_STORE_BYTES:
                     return self._compact_nonces(entry)
 
-            if is_findings:
+            if is_findings and not owned:
                 try:
                     self._begin_findings_transaction()
                 except OSError:
@@ -827,7 +874,7 @@ class Signer:
                 try:
                     os.ftruncate(fd, start)
                     os.fsync(fd)
-                    if is_findings:
+                    if is_findings and not owned:
                         self._finish_findings_transaction()
                 except OSError:
                     if path is not None and path == self.nonce_store:
@@ -840,7 +887,7 @@ class Signer:
                         self.findings_blocked = True
                 raise
 
-            if is_findings:
+            if is_findings and not owned:
                 try:
                     self._finish_findings_transaction()
                 except OSError:

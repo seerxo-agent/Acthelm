@@ -262,6 +262,25 @@ and durable persistence of the complete structured answer.
 
 ### Durable fail-closed audit failure
 
+Before the reviewer is asked, the signer creates the log's existing
+pending marker (findings.jsonl.pending) and makes it durable. If it
+cannot, the review is refused with HTTP 503 and the reviewer is not
+asked. One review runs at a time: a request arriving while another
+review is in flight gets 503 and is not asked. The gateway already
+sends one review at a time (each tick holds an exclusive lock), so
+this refusal arises only from a second client. For the gateway, any
+such 503 is a bounded, counted "reviewer not asked" attempt.
+
+The marker is removed only once nothing the reviewer said can be
+lost:
+
+- no answer arrived (the reviewer was unreachable);
+- an approval was received (it carries no claim);
+- a rejection or invalid answer was durably recorded, either sealed
+  or as its answer_not_sealed record.
+
+The audit transaction completes before anything is signed.
+
 A rejection or invalid answer that cannot be sealed, or whose
 record cannot be written, blocks the signer. The block refuses
 every later review with HTTP 503 before the model is asked, and
@@ -269,12 +288,15 @@ readiness reports it.
 
 - An unsealed answer: its answer_not_sealed record stays in the
   log. Every load sees the record and blocks again.
-- An unwritten record: the log's existing pending marker
-  (findings.jsonl.pending) is left in place. If even that cannot
-  be created, the running process stays blocked.
+- An unwritten record: the marker stays in place.
+- A crash or restart of the signer while a review is in flight,
+  at any point after the marker was created, leaves the marker.
+  An operational restart during a review therefore also needs
+  the founder recovery below.
 
 Neither a restart nor valid recipients clear the block. Nothing
-unencrypted is persisted.
+unencrypted is persisted. A recovery statement is never applied
+while this process has a review in flight.
 
 Recovery is founder-only:
 
