@@ -1,4 +1,6 @@
-# Current review signer image security assessment
+# Historical review signer image security assessment (feadbc6)
+
+This image is not the release image. The current assessment is REVIEW_SIGNER_IMAGE_ASSESSMENT_1E776B8.md.
 
 ## Exact identity
 

@@ -1,0 +1,8 @@
+Read-only production audit-log compatibility check, 2026-12-17 (seerxo-admin), candidate 1e776b812c061547b94ad02e628f43b5ac484ea4
+Live log /var/lib/review-signer/findings.jsonl: 45755 bytes, 49 records (43 REJECT, 6 APPROVE), no torn tail, no pending marker,
+0 answer_not_sealed, 0 V2 records, 0 audit_recovery records.
+Candidate scripts/audit_boundary.py describe_prefix on the live log: record_count 49, prefix_bytes 45755,
+prefix_sha256 8dd70f77d2fdbf6f189a435b9e4828f4ab5b40a3438aad20e36acce53a9cc811 (every record valid V1).
+Candidate image sha256:0f893a0756119e9ea7dd427a12baa00b051d8cc0415d05cac96d1c2fdc3ad827, isolated (network none, read-only,
+cap-drop ALL, uid 10002) on a root-only temporary copy: NEW SIGNER LOG VALIDATION True, AUDIT_FAILURE False, PENDING False;
+copy byte-identical to the live log afterwards; copy deleted. No record contents were printed or copied off the host.
