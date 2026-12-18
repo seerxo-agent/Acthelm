@@ -3067,3 +3067,31 @@ def test_no_recovery_in_flight(k, tmp_path, monkeypatch):
     gate.set()
     t.join(20)
     assert results["first"][0] == 200
+
+
+def test_stale_end_keeps_review(k, tmp_path):
+    """Only the review holding the marker ends it: a late end from an earlier request leaves the current one."""
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    assert s.handle(request(k))[0] == 200
+    current, earlier = object(), object()
+    with s.log_lock:
+        assert s._begin_review(current) is None
+        s._end_review(earlier, True)
+    assert s.reviewing is current and (tmp_path / "findings.jsonl.pending").exists()
+    assert "in progress" in s.key_ready()
+
+
+def test_second_instance_no_recovery(k, tmp_path):
+    """A second signer instance on the same stores never resolves the marker of the running one's review."""
+    log, store = tmp_path / "findings.jsonl", store_at(tmp_path)
+    first = signer(k, Reasoner(), findings_log=str(log), nonce_store=str(store))
+    assert first.handle(request(k))[0] == 200
+    with first.log_lock:
+        assert first._begin_review(object()) is None     # a review in flight in the first process
+    second = signer(k, Reasoner(), findings_log=str(log), nonce_store=str(store),
+                    audit_recovery=_recovery(k, tmp_path, log))
+    assert second.key_ready()
+    assert (tmp_path / "findings.jsonl.pending").exists()
+    assert "audit_recovery" not in log.read_text()
+    os.close(first.nonce_owner)

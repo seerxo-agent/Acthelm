@@ -277,7 +277,7 @@ class Signer:
         self.findings_blocked = False
         self.audit_failure = False                   # the log holds an answer_not_sealed record no recovery follows
         self.audit_recovery = audit_recovery
-        self.reviewing = False                       # this process holds the pending marker for a review in flight
+        self.reviewing: object | None = None         # the token of the review holding the pending marker, if any
         self.safe_to_clear = True
         self.lock = threading.Lock()
         self.log_lock = threading.RLock()   # one record at a time: a failed write's truncate must not cut another
@@ -294,10 +294,15 @@ class Signer:
             return "gateway requester key is not installed"
         if self.require_findings_log and self.findings_log is None:
             return "the review findings log is not configured: verdicts would go unrecorded"
+        with self.lock:                              # never beside a reservation: a late load would drop it
+            if not self.nonces_loaded and not self._load_nonces():
+                return "the nonce store cannot be read safely (missing directory, owner, mode, link or corrupt record)"
         if self.findings_log is not None:
             with self.log_lock:
-                if self.reviewing:
+                if self.reviewing is not None:
                     return "another review is in progress; the reviewer was not asked; retry"
+                # Only the process holding the nonce store's owner lock (loaded above) is the signer: another
+                # instance never resolves a marker the running one may hold for a review in flight.
                 self._apply_audit_recovery()
                 if not self._findings_ready():
                     return "the review findings log cannot be verified safely"
@@ -311,9 +316,6 @@ class Signer:
                 seal_answer(["ready"], recipient[0])
             except SealFailed:
                 return "an audit recipient certificate cannot be used for encryption"
-        with self.lock:                              # never beside a reservation: a late load would drop it
-            if not self.nonces_loaded and not self._load_nonces():
-                return "the nonce store cannot be read safely (missing directory, owner, mode, link or corrupt record)"
         return None
 
     def _load_nonces(self) -> bool:
@@ -532,11 +534,11 @@ class Signer:
         finally:
             os.close(fd)
 
-    def _begin_review(self) -> str | None:
+    def _begin_review(self, token: object) -> str | None:
         """Called under log_lock. One review at a time: create the pending marker durably, or say why not."""
         if self.findings_log is None:
             return None
-        if self.reviewing:
+        if self.reviewing is not None:
             return "another review is in progress; the reviewer was not asked; retry"
         if self.findings_blocked or self._findings_pending_exists():
             return "the review findings log cannot be verified safely"
@@ -544,14 +546,15 @@ class Signer:
             self._begin_findings_transaction()
         except OSError:
             return "the audit marker could not be recorded durably; the reviewer was not asked"
-        self.reviewing = True
+        self.reviewing = token
         return None
 
-    def _end_review(self, clear: bool) -> None:
-        """Called under log_lock. Remove the marker only if nothing the reviewer said can have been lost."""
-        if self.findings_log is None or not self.reviewing:
+    def _end_review(self, token: object, clear: bool) -> None:
+        """Called under log_lock, by the review that holds the marker (its token) only. Remove the marker only if
+        nothing the reviewer said can have been lost."""
+        if self.findings_log is None or self.reviewing is not token:
             return
-        self.reviewing = False
+        self.reviewing = None
         if not clear:
             return                                   # the marker stays: every later load refuses until recovery
         try:
@@ -640,18 +643,19 @@ class Signer:
             return 403, {"error": "review requests must be signed by the gateway and recent"}
         # The audit marker is durable before the nonce is used and the reviewer asked; it is removed only once nothing
         # the reviewer said can be lost. A crash, or a failed write, in between leaves it: every later load refuses.
+        token = object()                                   # this request's claim on the marker
         with self.log_lock:
-            problem = self._begin_review()
-        if problem:
-            return 503, {"error": problem}
-        self.safe_to_clear = True                          # until the reviewer is asked, nothing can be lost
+            problem = self._begin_review(token)
+            if problem:
+                return 503, {"error": problem}
+            self.safe_to_clear = True                      # until the reviewer is asked, nothing can be lost
         try:
-            return self._review(packet, asked_at)
+            return self._review(packet, asked_at, token)
         finally:
             with self.log_lock:
-                self._end_review(self.safe_to_clear and not self.findings_blocked)
+                self._end_review(token, self.safe_to_clear and not self.findings_blocked)
 
-    def _review(self, packet: dict, asked_at: str) -> tuple[int, dict]:
+    def _review(self, packet: dict, asked_at: str, token: object) -> tuple[int, dict]:
         with self.lock:                                    # check-and-set atomically under ThreadingMixIn
             if not self.nonces_loaded:
                 return 503, {
@@ -738,7 +742,7 @@ class Signer:
                 if att["verdict"] == "APPROVE":          # an approval carries no claim: nothing is lost
                     self.safe_to_clear = True
                 return 502, {"error": "the review record could not be written; nothing signed"}
-            self._end_review(True)                   # the audit transaction completes before anything is signed
+            self._end_review(token, True)            # the audit transaction completes before anything is signed
             if self.findings_blocked:
                 return 502, {"error": "the review record could not be written; nothing signed"}
             return 200, {"attestation": att, "signature": rg.sign(rg.canonical(att), self.key_path, rg.NS_REVIEW)}
@@ -846,7 +850,7 @@ class Signer:
             return False
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            owned = is_findings and self.reviewing      # the review's marker already covers this write
+            owned = is_findings and self.reviewing is not None   # the review's marker already covers this write
             if is_findings:
                 if not owned and self._findings_pending_exists():
                     return False

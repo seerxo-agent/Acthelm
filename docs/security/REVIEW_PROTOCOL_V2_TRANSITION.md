@@ -296,7 +296,9 @@ readiness reports it.
 
 Neither a restart nor valid recipients clear the block. Nothing
 unencrypted is persisted. A recovery statement is never applied
-while this process has a review in flight.
+while a review is in flight. Only the signer process that holds
+the nonce store's owner lock applies one, so a second instance
+cannot resolve the running signer's marker.
 
 Recovery is founder-only:
 
