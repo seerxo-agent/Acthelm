@@ -1,0 +1,45 @@
+REHEARSAL DIRECTORY: /var/lib/acthelm-cutover-rehearsal-hPGIh6
+pack	7391a1d149ed92c9b5ce323848096f346271662c
+V1 BASELINE BUNDLES: PASS
+REAL SYSTEMD FENCE: PASS
+INTERRUPTED MIXED STATE: PASS
+FORWARD RECOVERY: PASS
+EXACT BUNDLE SOURCE PARITY: PASS
+LEDGER PRESERVATION: PASS
+WRONG SIGNER BLOCKED: PASS
+WARNING: The requested image's platform (linux/amd64) does not match the detected host platform (linux/arm64/v8) and no specific platform was requested
+{
+  "architecture": "amd64",
+  "container_executed": false,
+  "files": {
+    "app/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "app/redact.py": "55982df58de65d2d7a203f40b4b6445f55204fb7f160bd1964ac825c63239a53",
+    "app/release_gateway.py": "3ffaa21fa08627dcb343d2624b1e42fdf8a4b243ce01c8d0276cfdcfbfc2f0e0",
+    "app/review_signer.py": "fb2f75396a2b712f9740aba55ca99f0a7223344c9a7d8b4b72ea11796a1ad7ad"
+  },
+  "image_id": "sha256:6a07a9dd162b04746c70b5fb5c4fe77d84e6a24a6f1d1f66a55cc343a1ec8a97",
+  "source_parity": true,
+  "source_sha": "f773309279d65247f71f497ae79ace0364e3f2e4"
+}
+review-signer POST /review 400
+LEGACY PACKET REFUSAL: PASS
+review-signer POST /review 503
+NONCE TRANSITION REFUSAL: PASS
+Waiting through nonce fence: 599s
+review-signer POST /review 200
+NONCE TRANSITION RECOVERY: PASS
+SIGNED V2 APPROVAL: PASS
+review-signer POST /review 409
+NONCE REPLAY REFUSAL: PASS
+review-signer POST /review 200
+SIGNED REJECTION ENFORCEMENT: PASS
+review-signer POST /review 502
+INVALID OUTPUT REFUSAL: PASS
+FOUNDER AND OPERATOR EXACT RECOVERY: PASS
+TAMPER AND UNAUTHORIZED RECIPIENT REFUSAL: PASS
+UNKNOWN-FORMAT SECRET ABSENT FROM LOG: PASS
+LOG CONFIDENTIALITY: PASS
+SIGNER INTEGRATION REHEARSAL: PASS
+COORDINATED ACCEPTANCE: PASS
+SCHEDULING RESTORATION: PASS
+BUNDLE REHEARSAL: PASS

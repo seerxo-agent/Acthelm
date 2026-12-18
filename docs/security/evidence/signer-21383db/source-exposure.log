@@ -1,0 +1,319 @@
+===== EXACT SOURCE =====
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4
+===== SIGNER IMPORTS =====
+47:import fcntl
+48:import hashlib
+49:import json
+50:import os
+51:import socketserver
+52:import stat
+53:import subprocess
+54:import sys
+55:import tempfile
+56:import threading
+57:import urllib.request
+58:from datetime import datetime, timezone
+59:from http.server import BaseHTTPRequestHandler
+60:from pathlib import Path
+62:from app import release_gateway as rg
+===== EXTERNAL PROCESS CALLS =====
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:3:Design and threat model: docs/security/RELEASE_GATEWAY.md. Standard library plus `git` and `ssh-keygen` only,
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:30:import subprocess
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:115:        self.proc = subprocess.Popen(["git", "-C", str(git_dir), *args], stdout=subprocess.PIPE,
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:116:                                     stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:117:                                     stderr=subprocess.DEVNULL)
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:174:            raise subprocess.CalledProcessError(self.proc.returncode, "git")
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:200:                raise subprocess.CalledProcessError(1, "git ls-tree")
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:205:                raise subprocess.CalledProcessError(1, "git cat-file")
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:210:                    raise subprocess.CalledProcessError(1, "git cat-file")
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:214:                raise subprocess.CalledProcessError(1, "git cat-file")
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:318:    size = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-s", f"{sha}:{path}"], capture_output=True,
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:324:    out = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{sha}:{path}"], capture_output=True,
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:344:    out = subprocess.run(["git", "-C", str(git_dir), "-c", "core.quotePath=false", "diff", "--no-renames",
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:353:    out = subprocess.run(["git", "-C", str(git_dir), "-c", "core.quotePath=false", "diff", "--no-renames",
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:365:    out = subprocess.run(["git", "-C", str(git_dir), "-c", "core.quotePath=false", "-c", "core.hooksPath=/dev/null",
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:374:    out = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{sha}:{path}"], capture_output=True)
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:458:    names = subprocess.run(["git", "-C", str(git_dir), "-c", "core.quotePath=false", "ls-tree", "-r", "-z",
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:466:        source = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{sha}:{name}"], check=True,
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:502:# --------------------------------------------------------------------------- signatures (ssh-keygen -Y)
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:508:        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(private_key), "-n", namespace, str(msg)],
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:523:            r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "signer", "-n", namespace,
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/release_gateway.py:525:        except (OSError, subprocess.SubprocessError):
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/review_signer.py:53:import subprocess
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/review_signer.py:77:OPENSSL = "/usr/bin/openssl"          # the pinned Debian openssl in the signer image (Dockerfile review-signer)
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/review_signer.py:106:    """The file's certificates one by one, or none if it holds anything else. Given a whole file, openssl silently
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/review_signer.py:137:        r = subprocess.run([OPENSSL, "x509", "-noout", "-startdate", "-dateopt", "iso_8601", "-pubkey", "-checkend", "0"],
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/review_signer.py:142:    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, IndexError, ValueError):
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/review_signer.py:159:            r = subprocess.run([OPENSSL, "cms", "-encrypt", "-binary", "-aes-256-gcm", "-outform", "PEM", *recipients],
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/review_signer.py:161:    except (OSError, subprocess.SubprocessError) as error:
+21383db59fcc7ae2dab6c8cf0fc7a73efca1cbc4:app/review_signer.py:166:        raise SealFailed("openssl cms -encrypt failed")
+===== COMPONENT REFERENCES =====
+===== SIGNER DOCKERFILE =====
+FROM --platform=linux/amd64 python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS review-signer
+RUN apt-get -o APT::Update::Error-Mode=any update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        'apt=3.0.4' \
+        'base-files=13.8+deb13u8' \
+        'ca-certificates=20250419+deb13u1' \
+        'libapt-pkg7.0:amd64=3.0.4' \
+        'libc-bin=2.41-12+deb13u6' \
+        'libc6:amd64=2.41-12+deb13u6' \
+        'liblzma5:amd64=5.8.1-1+deb13u2' \
+        'libpcre2-8-0:amd64=10.46-1~deb13u3' \
+        'libssl3t64:amd64=3.5.10-1~deb13u1' \
+        'libzstd1:amd64=1.5.7+dfsg-1+deb13u1' \
+        'login.defs=1:4.17.5-0+deb13u1' \
+        'openssh-client=1:10.0p1-7+deb13u4' \
+        'openssl=3.5.10-1~deb13u1' \
+        'openssl-provider-legacy=3.5.10-1~deb13u1' \
+        'passwd=1:4.17.5-0+deb13u1' \
+        'tzdata=2026f-0+deb13u1' \
+        'zlib1g:amd64=1:1.3.dfsg+really1.3.1-1+deb13u1' \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --no-create-home --uid 10002 signer
+RUN python -m pip uninstall -y pip
+WORKDIR /app
+COPY app/__init__.py app/redact.py app/release_gateway.py app/review_signer.py ./app/
+USER signer
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+CMD ["python", "-m", "app.review_signer"]
+
+# --------------------------------------------------------------------------- egress
+# The coder's only way out: tinyproxy with a default-deny host allowlist (CODER_RUNTIME.md D3).
+FROM debian:bookworm-slim@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251 AS egress
+===== SIGNER DEPLOYMENT =====
+214-
+215-  # Release review signer (docs/security/RELEASE_GATEWAY.md, F1). The only holder of the reviewer key: no model CLI,
+216-  # no Docker socket, no control-plane secret, no route out. It reaches company-reasoner on review-net (the worker is
+217-  # not on it); the host gateway reaches it through a Unix socket in /run/review-signer-socket, which no agent
+218-  # container mounts. Inert until the founder installs the key and the gateway public key and starts the profile.
+219:  company-review-signer:
+220-    profiles: [release]
+221-    build:
+222-      context: .
+223-      target: review-signer
+224:    image: company-os-review-signer:${COMPANY_OS_IMAGE_TAG:-latest}
+225-    container_name: company-review-signer
+226-    restart: unless-stopped
+227-    user: "10002:10002"
+228-    environment:
+229-      REASONER_URL: http://company-reasoner:8100
+230-      REVIEW_SIGNING_KEY: /run/review-signer/key
+231-      REVIEW_REQUESTER_KEY: /run/review-signer/gateway.pub
+232-      # Audit encryption (app/review_signer.seal_answer): the certificates of the founder and at least one operator in
+233-      # one file, the founder's SSH signature over its exact bytes (namespace acthelm-review-audit-recipient-v1) and the
+234-      # founder SSH public key. Public material only: no audit private key reaches this host. Missing or invalid: 503.
+235-      REVIEW_AUDIT_RECIPIENT: /run/review-signer/audit-recipient.pem
+236-      REVIEW_AUDIT_RECIPIENT_SIG: /run/review-signer/audit-recipient.pem.sig
+237-      REVIEW_FOUNDER_KEY: /run/review-signer/founder.pub
+238-      REVIEW_SIGNER_SOCKET: /run/review-signer-socket/signer.sock
+239-      TZ: UTC
+240-    volumes:
+241:      - /etc/review-signer:/run/review-signer:ro
+242-      - /run/review-signer-socket:/run/review-signer-socket
+243-      # app/review_signer.FINDINGS_LOG: each verdict's finding kinds, reason codes and resolved locations in plaintext,
+244-      # an answer with findings or an invalid one only as CMS sealed for the founder and operators, who read it offline
+245-      # (scripts/read-review-findings.py); never plaintext claims, the diff or a key. Root creates it owned
+246-      # by 10002, mode 0700; without it the signer answers 503 and signs nothing.
+247:      - /var/lib/review-signer:/var/lib/review-signer
+248-    read_only: true
+249-    tmpfs:
+250-      - /tmp:size=64m,mode=1777
+251-    cap_drop:
+252-      - ALL
+253-    security_opt:
+254-      - no-new-privileges:true
+255-    pids_limit: 64
+256-    cpus: 0.5
+257-    mem_limit: 256m
+258-    networks: [review-net]
+259-    logging: *logging
+260-
+261-  # The reasoner's egress (same image and allowlist as the Stage C coder's company-egress,
+262-  # scripts/coder/allowlist): CONNECT to 443 on the provider hosts, nothing else. A separate
+263-  # instance, so the coder and reasoner networks never share a container.
+264-  company-reasoner-egress:
+265-    build:
+266-      context: .
+267-      target: egress
+268-    image: ${COMPANY_OS_IMAGE_EGRESS:?bound image ID required}
+269-    container_name: company-reasoner-egress
+270-    restart: unless-stopped
+271-    networks: [reasoner-net, reasoner-egress]
+272-    read_only: true
+273-    tmpfs:
+274-      - /run:size=1m,uid=65534,gid=65534
+275-    cap_drop:
+276-      - ALL
+277-    security_opt:
+278-      - no-new-privileges:true
+279-    pids_limit: 64
+280-    mem_limit: 128m
+281-    logging: *logging
+282-
+283-  cloudflared:
+284-    image: cloudflare/cloudflared:latest
+285-    container_name: company-cloudflared
+286-    restart: unless-stopped
+287-    command: tunnel --no-autoupdate run
+288-    environment:
+289-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN is required}
+290-    # TASK-0017: lets the tunnel reach Coolify's webhook listener on the host
+291-    # (http://host.docker.internal:8000) without port 8000 being public. Traffic enters
+292-    # through the docker bridge, not eth0, so the COOLIFY-EDGE firewall does not see it.
+293-    extra_hosts:
+294-      - "host.docker.internal:host-gateway"
+295-    depends_on:
+296-      company-api:
+297-        condition: service_healthy
+298-    logging: *logging
+299-
+300-  # Stage C coder egress (docs/CODER_RUNTIME.md D3). Profile-gated: a normal `up` never
+301-  # starts it; the founder runs `sudo scripts/compose-bound.sh --profile stage-c up -d company-egress`.
+302-  company-egress:
+303-    build:
+304-      context: .
+305-      target: egress
+306-    image: company-os-egress:${COMPANY_OS_IMAGE_TAG:-latest}
+307-    container_name: company-egress
+308-    profiles: ["stage-c"]
+309-    restart: unless-stopped
+310-    networks: [coder-net, coder-egress]
+311-    read_only: true
+312-    tmpfs:
+313-      - /run:size=1m,uid=65534,gid=65534
+314-    cap_drop:
+315-      - ALL
+316-    security_opt:
+317-      - no-new-privileges:true
+318-    pids_limit: 64
+319-    mem_limit: 128m
+320-    logging: *logging
+321-
+322-volumes:
+323-  company-postgres-data:
+324-    name: company-postgres-data
+325-  company-worker-codex:
+326-    name: company-worker-codex
+327-  company-worker-claude:
+328-    name: company-worker-claude
+329-  # Legacy, unattached volume. Stage C coding is Claude-only; the Codex reviewer uses
+330-  # company-worker-codex in company-reasoner and must never be logged in here.
+331-  company-coder-codex:
+332-    name: company-coder-codex
+333-
+334-networks:
+335-  default:
+336-    name: company-os
+337-  youtube-auto:
+338-    external: true
+339-    name: youtube-auto_default
+340-  # company-worker <-> company-reasoner (+ its egress proxy). No route out: the CLIs reach
+341-  # their providers only through company-reasoner-egress.
+342-  reasoner-net:
+343-    name: company-reasoner-net
+344-    internal: true
+345-  reasoner-egress:
+346-    name: company-reasoner-egress
+347-  # No route out: a coder on this network reaches only company-egress.
+===== ACTIVATION CONFIGURATION =====
+34-    return [
+35-        "create",
+36-        "--name", NAME,
+37-        "--pull", "never",
+38-        "--restart", "no",
+39:        "--network", NETWORK,
+40:        "--user", "10002:10002",
+41:        "--read-only",
+42:        "--cap-drop", "ALL",
+43:        "--security-opt", "no-new-privileges",
+44-        "--tmpfs", "/tmp:size=64m,mode=1777",
+45:        "--pids-limit", "64",
+46-        "--cpus", "0.5",
+47:        "--memory", "256m",
+48:        "--memory-swap", "256m",
+49-        "--log-driver", "json-file",
+50-        "--log-opt", "max-size=10m",
+51-        "--log-opt", "max-file=3",
+52:        "--mount",
+53-        "type=bind,src=/etc/review-signer,"
+54-        "dst=/run/review-signer,readonly",
+55:        "--mount",
+56-        "type=bind,src=/run/review-signer-socket,"
+57-        "dst=/run/review-signer-socket",
+58:        "--mount",
+59-        "type=bind,src=/var/lib/review-signer,"
+60-        "dst=/var/lib/review-signer",
+61-        "-e", "TZ=UTC",
+62-        "-e", "REASONER_URL=http://company-reasoner:8100",
+63-        "-e", "REVIEW_SIGNING_KEY=/run/review-signer/key",
+--
+83-        not info["State"]["Running"],
+84-        "signer started unexpectedly",
+85-    )
+86-
+87-    require(
+88:        c["User"] == "10002:10002"
+89-        and c["Cmd"] == ["python", "-m", "app.review_signer"]
+90-        and not c.get("Entrypoint"),
+91-        "unexpected signer execution configuration",
+92-    )
+93-
+--
+100-        "signer isolation mismatch",
+101-    )
+102-
+103-    require(
+104-        any(option in (
+105:            "no-new-privileges",
+106:            "no-new-privileges:true",
+107-        ) for option in h["SecurityOpt"]),
+108:        "no-new-privileges missing",
+109-    )
+110-
+111-    require(
+112-        h["NetworkMode"] == NETWORK
+113-        and h["RestartPolicy"]["Name"] == "no"
+--
+128-                m["Type"] == "tmpfs"
+129-                and m["Destination"] == "/tmp"
+130-            )
+131-            for m in info["Mounts"]
+132-        ),
+133:        "unexpected mount type",
+134-    )
+135-
+136-    bindings = [
+137-        (m["Source"], m["Destination"], m["RW"])
+138-        for m in info["Mounts"]
+--
+146-            ("/run/review-signer-socket",
+147-             "/run/review-signer-socket", True),
+148-            ("/var/lib/review-signer",
+149-             "/var/lib/review-signer", True),
+150-        },
+151:        "unexpected signer mounts",
+152-    )
+153-
+154-
+155-def verify_stopped(run, old_id):
+156-    info = json.loads(
+--
+202-    sleep=time.sleep
+203-):
+204-    # No activation command is allowed before verification.
+205-    preflight(sha, image, evidence, statement, signature)
+206-
+207:    network = json.loads(
+208:        run("network", "inspect", NETWORK)
+209-    )[0]
+210-
+211-    require(
+212:        network["Internal"] is True,
+213:        "review network is not internal",
+214-    )
+215-
+216-    old = json.loads(
+217-        run("container", "inspect", NAME)
+218-    )[0]
