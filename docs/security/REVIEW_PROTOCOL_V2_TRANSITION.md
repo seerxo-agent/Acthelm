@@ -274,7 +274,8 @@ such 503 is a bounded, counted "reviewer not asked" attempt.
 The marker is removed only once nothing the reviewer said can be
 lost:
 
-- no answer arrived (the reviewer was unreachable);
+- the request never reached the reviewer (the connection was refused,
+  or the reasoner's name did not resolve);
 - an approval was received (it carries no claim);
 - a rejection or invalid answer was durably recorded, either sealed
   or as its answer_not_sealed record.
@@ -289,6 +290,10 @@ readiness reports it.
 - An unsealed answer: its answer_not_sealed record stays in the
   log. Every load sees the record and blocks again.
 - An unwritten record: the marker stays in place.
+- A request that reached the reviewer but got no answer (a timeout
+  or a reset while waiting) leaves the marker: the review may have
+  finished, so its verdict counts as lost. A reasoner timeout during
+  a review therefore also needs the founder recovery below.
 - A crash or restart of the signer while a review is in flight,
   at any point after the marker was created, leaves the marker.
   An operational restart during a review therefore also needs

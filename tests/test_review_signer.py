@@ -3,16 +3,19 @@ asserts. It builds the review itself, asks company-reasoner, and signs only a st
 authenticated, fresh, single-use gateway request. Throwaway keys only."""
 import base64
 import hashlib
+import http.client
 import json
 import os
 import stat
 import re
 import runpy
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -3034,15 +3037,35 @@ def test_crash_after_answer(k, tmp_path, monkeypatch, at):
     assert recovered.handle(request(k, packet(nonce="12" * 16)))[0] == 200
 
 
-def test_unreachable_reviewer_clears(k, tmp_path):
-    """No answer arrived: nothing can be lost, the marker goes and the next review proceeds."""
+@pytest.mark.parametrize("error", [ConnectionRefusedError(), urllib.error.URLError(ConnectionRefusedError()),
+                                   urllib.error.URLError(socket.gaierror())], ids=["refused", "url-refused", "dns"])
+def test_unreachable_reviewer_clears(k, tmp_path, error):
+    """The request never left: nothing can be lost, the marker goes and the next review proceeds."""
     log = tmp_path / "findings.jsonl"
     s = signer(k, Reasoner(), findings_log=str(log))
-    s.ask = lambda body: (_ for _ in ()).throw(ConnectionError("down"))
+    s.ask = lambda body: (_ for _ in ()).throw(error)
     assert s.handle(request(k))[0] == 502
     assert not (tmp_path / "findings.jsonl.pending").exists()
     s.ask = Reasoner()
     assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 200
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), ConnectionResetError(), urllib.error.URLError(TimeoutError()),
+                                   http.client.RemoteDisconnected()], ids=["timeout", "reset", "url-timeout", "closed"])
+def test_asked_no_answer_blocks(k, tmp_path, error):
+    """Asked, but no answer arrived (it may follow a finished review): every later load refuses until recovery."""
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    assert s.handle(request(k))[0] == 200
+    s.ask = lambda body: (_ for _ in ()).throw(error)
+    status, answer = s.handle(request(k, packet(nonce="cd" * 16)))
+    assert status == 502 and "founder audit recovery" in answer["error"]
+    assert (tmp_path / "findings.jsonl.pending").exists()
+    restarted, reasoner = signer(k, Reasoner(), findings_log=str(log)), Reasoner()
+    restarted.ask = reasoner
+    assert restarted.handle(request(k, packet(nonce="ef" * 16)))[0] == 503 and reasoner.calls == []
+    recovered = signer(k, Reasoner(), findings_log=str(log), audit_recovery=_recovery(k, tmp_path, log))
+    assert recovered.handle(request(k, packet(nonce="12" * 16)))[0] == 200
 
 
 def test_no_recovery_in_flight(k, tmp_path, monkeypatch):

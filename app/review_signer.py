@@ -61,6 +61,7 @@ import hashlib
 import http.client
 import json
 import os
+import socket
 import socketserver
 import stat
 import subprocess
@@ -716,9 +717,13 @@ class Signer:
                 "error": "malformed reviewer response; nothing signed"
                 + ("" if kept else "; the invalid answer could not be recorded")
             }
-        except Exception as error:   # the reviewer is unreachable: no verdict, nothing signed, nothing received
-            self.safe_to_clear = True
-            return 502, {"error": f"reviewer unreachable: {type(error).__name__}"}
+        except Exception as error:   # no verdict received, nothing signed
+            # Only a request that provably never left (no connection) can have produced no answer. Any later failure
+            # (a timeout or reset while waiting) may follow a finished review: the marker stays, as for a lost answer.
+            self.safe_to_clear = not_delivered(error)
+            return 502, {"error": f"reviewer unreachable: {type(error).__name__}"
+                                  + ("" if self.safe_to_clear else "; the reviewer may have answered: reviews are blocked "
+                                                                   "until a founder audit recovery")}
         # company-reasoner /run returns asdict(ProviderResult) + health, which has no "ok" key (ok is a property);
         # derive it exactly as ProviderResult.ok does (app/providers.py, keep in step): AVAILABLE and output present.
         ok = (isinstance(result, dict) and result.get("health") == "AVAILABLE" and result.get("output") is not None
@@ -989,6 +994,12 @@ class NoReviewRedirect(urllib.request.HTTPRedirectHandler):
         self, req, fp, code, msg, headers, newurl
     ):
         return None
+
+
+def not_delivered(error: BaseException) -> bool:
+    """The request never reached the reasoner: the connection was refused or the name did not resolve."""
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(reason, (ConnectionRefusedError, socket.gaierror, FileNotFoundError))
 
 
 def open_reasoner_response(request, timeout):

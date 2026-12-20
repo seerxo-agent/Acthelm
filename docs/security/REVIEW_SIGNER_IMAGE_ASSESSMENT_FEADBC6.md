@@ -1,6 +1,6 @@
 # Historical review signer image security assessment (feadbc6)
 
-This image is not the release image. The current assessment is REVIEW_SIGNER_IMAGE_ASSESSMENT_A5F3FB8.md.
+This image is not the release image: no image has yet been built from this code.
 
 ## Exact identity
 
