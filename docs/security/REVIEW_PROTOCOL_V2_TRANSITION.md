@@ -287,7 +287,11 @@ That covers:
 - an interrupted or incomplete response;
 - one over the size limit, read only up to it;
 - one whose HTTP framing cannot show it whole: anything but a
-  single matching Content-Length, for any status.
+  single matching Content-Length;
+- any HTTP error status, which can follow a finished review whose
+  answer was never returned;
+- one still arriving after the whole-exchange deadline (the review
+  timeout plus 60 seconds), which is cut off there.
 
 An approval that cannot be recorded is not signed. Its marker is
 removed anyway, because an approval carries no claim.

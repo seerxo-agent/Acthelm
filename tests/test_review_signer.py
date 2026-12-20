@@ -3131,8 +3131,10 @@ def test_second_instance_no_recovery(k, tmp_path):
                                    rs.MalformedAnswer(b'{"verdict":"REJ', "incomplete_http_response"),
                                    rs.MalformedAnswer(b'{"verdict":"REJ', "invalid_http_framing"),
                                    rs.MalformedAnswer(b'{"verdict":"REJ', "invalid_content_length"),
+                                   rs.MalformedAnswer(b'{"error":"x"}', "http_error_response"),
+                                   rs.MalformedAnswer(b'{"verdict":"REJ', "response_deadline_exceeded"),
                                    rs.AnswerTooLarge(b'{"verdict":"REJECT"')],
-                         ids=["interrupted", "incomplete", "framing", "length", "large"])
+                         ids=["interrupted", "incomplete", "framing", "length", "http-error", "deadline", "large"])
 def test_partial_answer_blocks(k, tmp_path, error):
     """Only part of the answer arrived: its prefix is recorded, and every later load refuses until recovery."""
     log = tmp_path / "findings.jsonl"
@@ -3158,3 +3160,33 @@ def test_complete_malformed_clears(k, tmp_path):
     assert not (tmp_path / "findings.jsonl.pending").exists()
     s.ask = Reasoner()
     assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 200
+
+
+def test_answer_deadline(monkeypatch):
+    """A response trickling past the whole-exchange deadline is cut off as incomplete, not read indefinitely."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    body = b'{"health":"AVAILABLE","output":null}'
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body[:5]); self.wfile.flush()
+            self.wfile.write(body[5:])
+
+        def log_message(self, *args):
+            pass
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    clock = iter([0.0] + [rs.ANSWER_DEADLINE_S + 1.0] * 100)
+    monkeypatch.setattr(rs.time, "monotonic", lambda: next(clock))
+    try:
+        with pytest.raises(rs.MalformedAnswer) as error:
+            rs.reasoner_ask(f"http://127.0.0.1:{server.server_port}")(
+                {"provider": "codex", "prompt": "p", "schema": {}, "timeout_s": 1, "max_turns": 1})
+        assert error.value.reason == "response_deadline_exceeded" and error.value.reason in rs.INCOMPLETE_ANSWERS
+    finally:
+        server.shutdown()

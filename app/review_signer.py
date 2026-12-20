@@ -68,6 +68,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -98,10 +99,12 @@ MIN_RECIPIENTS = 2
 MAX_RESPONSE_JSON_DEPTH = 64
 
 
-# A response cut short, or whose framing cannot show it whole: what the reviewer sent may not all have been received,
-# so recording it does not end the block. Only a body matching its single Content-Length is complete.
+# A response that may not hold the reviewer's whole answer: cut short, framed so it cannot be shown whole, over its
+# deadline, or an HTTP error (which can follow a finished review whose answer was never returned). Recording it does
+# not end the block. Only a 200 body matching its single Content-Length is complete.
 INCOMPLETE_ANSWERS = frozenset({"incomplete_http_response", "interrupted_http_response", "invalid_http_framing",
-                                "invalid_content_length"})
+                                "invalid_content_length", "http_error_response", "response_deadline_exceeded"})
+ANSWER_DEADLINE_S = REVIEW_TIMEOUT_S + 60   # the whole exchange, not each socket operation
 LOST_ANSWER = "; part of the answer was not received: reviews are blocked until a founder audit recovery"
 
 
@@ -1026,9 +1029,10 @@ def reasoner_ask(url: str):
     def ask(body: dict) -> dict:
         req = urllib.request.Request(url.rstrip("/") + "/run", data=rg.encode_reasoner_request(body), method="POST",
                                      headers={"content-type": "application/json"})
+        deadline = time.monotonic() + ANSWER_DEADLINE_S
         try:
             response = open_reasoner_response(
-                req, timeout=REVIEW_TIMEOUT_S + 60
+                req, timeout=ANSWER_DEADLINE_S
             )
         except urllib.error.HTTPError as error:
             response = error
@@ -1046,6 +1050,8 @@ def reasoner_ask(url: str):
                     if not chunk:
                         break
                     data.extend(chunk)
+                    if time.monotonic() > deadline:       # a slow trickle never holds a review open past it
+                        raise MalformedAnswer(bytes(data[:MAX_ANSWER]), "response_deadline_exceeded")
             except http.client.IncompleteRead as error:
                 data.extend(
                     error.partial[:MAX_ANSWER + 1 - len(data)]
