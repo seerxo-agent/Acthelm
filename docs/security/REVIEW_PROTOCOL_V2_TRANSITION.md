@@ -280,9 +280,17 @@ lost:
 - a rejection or invalid answer was received whole and durably
   recorded, either sealed or as its answer_not_sealed record.
 
-An answer cut short (an interrupted or incomplete response, or one
-over the size limit, read only up to it) has its received prefix
-recorded. The marker stays, because the rest of the answer is lost.
+An answer that may be incomplete has its received bytes recorded,
+and the marker stays, because the rest of the answer may be lost.
+That covers:
+
+- an interrupted or incomplete response;
+- one over the size limit, read only up to it;
+- one whose HTTP framing cannot show it whole: anything but a
+  single matching Content-Length, for any status.
+
+An approval that cannot be recorded is not signed. Its marker is
+removed anyway, because an approval carries no claim.
 
 The audit transaction completes before anything is signed.
 

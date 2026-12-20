@@ -98,8 +98,10 @@ MIN_RECIPIENTS = 2
 MAX_RESPONSE_JSON_DEPTH = 64
 
 
-# A response cut short: what the reviewer sent was not all received, so recording the prefix does not end the block.
-INCOMPLETE_ANSWERS = frozenset({"incomplete_http_response", "interrupted_http_response"})
+# A response cut short, or whose framing cannot show it whole: what the reviewer sent may not all have been received,
+# so recording it does not end the block. Only a body matching its single Content-Length is complete.
+INCOMPLETE_ANSWERS = frozenset({"incomplete_http_response", "interrupted_http_response", "invalid_http_framing",
+                                "invalid_content_length"})
 LOST_ANSWER = "; part of the answer was not received: reviews are blocked until a founder audit recovery"
 
 
@@ -1063,11 +1065,7 @@ def reasoner_ask(url: str):
 
             raw = bytes(data)
 
-            if status != 200:
-                raise MalformedAnswer(
-                    raw, "http_error_response"
-                )
-
+            # Framing first, for every status: only a body matching its single Content-Length is known to be whole.
             lengths = headers.get_all("Content-Length", [])
             transfers = headers.get_all("Transfer-Encoding", [])
             encodings = headers.get_all("Content-Encoding", [])
@@ -1094,6 +1092,11 @@ def reasoner_ask(url: str):
             if expected != len(raw):
                 raise MalformedAnswer(
                     raw, "incomplete_http_response"
+                )
+
+            if status != 200:
+                raise MalformedAnswer(
+                    raw, "http_error_response"
                 )
 
             try:

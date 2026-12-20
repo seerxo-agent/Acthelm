@@ -2785,6 +2785,12 @@ def bounded_http_fixture(raw):
         "incomplete_http_response",
     ),
     (
+        500,
+        b'{"verdict":"REJECT","claim":"PRIVATE_SOURCE_SENTINEL"}',
+        100,
+        "incomplete_http_response",
+    ),
+    (
         200,
         b'{"output":null,"output":"PRIVATE_SOURCE_SENTINEL"}',
         0,
@@ -3123,7 +3129,10 @@ def test_second_instance_no_recovery(k, tmp_path):
 
 @pytest.mark.parametrize("error", [rs.MalformedAnswer(b'{"verdict":"REJ', "interrupted_http_response"),
                                    rs.MalformedAnswer(b'{"verdict":"REJ', "incomplete_http_response"),
-                                   rs.AnswerTooLarge(b'{"verdict":"REJECT"')], ids=["interrupted", "incomplete", "large"])
+                                   rs.MalformedAnswer(b'{"verdict":"REJ', "invalid_http_framing"),
+                                   rs.MalformedAnswer(b'{"verdict":"REJ', "invalid_content_length"),
+                                   rs.AnswerTooLarge(b'{"verdict":"REJECT"')],
+                         ids=["interrupted", "incomplete", "framing", "length", "large"])
 def test_partial_answer_blocks(k, tmp_path, error):
     """Only part of the answer arrived: its prefix is recorded, and every later load refuses until recovery."""
     log = tmp_path / "findings.jsonl"
