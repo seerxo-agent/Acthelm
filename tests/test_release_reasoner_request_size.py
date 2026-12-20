@@ -75,7 +75,7 @@ def test_the_measured_bytes_are_the_bytes_sent(monkeypatch):
             self.headers = Message()
             self.headers["Content-Length"] = "2"
 
-    def open_response(req, timeout):
+    def open_response(req, timeout, deadline=None):
         assert req.full_url == "http://reasoner/run"
         assert req.get_method() == "POST"
         assert timeout == rs.REVIEW_TIMEOUT_S + 60

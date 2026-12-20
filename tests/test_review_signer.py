@@ -3162,31 +3162,43 @@ def test_complete_malformed_clears(k, tmp_path):
     assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 200
 
 
-def test_answer_deadline(monkeypatch):
-    """A response trickling past the whole-exchange deadline is cut off as incomplete, not read indefinitely."""
+
+@pytest.mark.parametrize("stall", ["body", "headers"])
+def test_answer_deadline(monkeypatch, stall):
+    """A reviewer trickling its headers or body is cut off at the whole-exchange deadline, even though every
+    single socket read makes progress, and the answer counts as incomplete."""
     import threading
+    import time as real_time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    body = b'{"health":"AVAILABLE","output":null}'
+    stop = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body[:5]); self.wfile.flush()
-            self.wfile.write(body[5:])
+            head = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
+            first = b"" if stall == "headers" else head + b'{"health"'
+            trickle = head if stall == "headers" else b" " * 100
+            try:
+                self.wfile.write(first); self.wfile.flush()
+                for byte in trickle:
+                    if stop.wait(0.2):
+                        return
+                    self.wfile.write(bytes([byte])); self.wfile.flush()
+            except OSError:
+                pass
 
         def log_message(self, *args):
             pass
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    clock = iter([0.0] + [rs.ANSWER_DEADLINE_S + 1.0] * 100)
-    monkeypatch.setattr(rs.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(rs, "ANSWER_DEADLINE_S", 1.0)
+    started = real_time.monotonic()
     try:
         with pytest.raises(rs.MalformedAnswer) as error:
             rs.reasoner_ask(f"http://127.0.0.1:{server.server_port}")(
                 {"provider": "codex", "prompt": "p", "schema": {}, "timeout_s": 1, "max_turns": 1})
         assert error.value.reason == "response_deadline_exceeded" and error.value.reason in rs.INCOMPLETE_ANSWERS
+        assert real_time.monotonic() - started < 5
     finally:
+        stop.set()
         server.shutdown()

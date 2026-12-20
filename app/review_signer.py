@@ -1017,99 +1017,139 @@ def not_delivered(error: BaseException) -> bool:
     return isinstance(reason, (ConnectionRefusedError, socket.gaierror, FileNotFoundError))
 
 
-def open_reasoner_response(request, timeout):
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        NoReviewRedirect(),
-    )
-    return opener.open(request, timeout=timeout)
+class AnswerDeadline:
+    """Shuts the reviewer connection down when the whole exchange's deadline passes. The clock enforces the deadline,
+    not read progress: a trickle of bytes or headers cannot hold the single review slot open past it."""
+
+    def __init__(self, seconds: float):
+        self.seconds, self.expired, self._timers = seconds, threading.Event(), []
+
+    def watch(self, sock) -> None:
+        def expire():
+            self.expired.set()
+            try:
+                sock.shutdown(socket.SHUT_RDWR)       # a blocked recv returns at once
+            except OSError:
+                pass
+        timer = threading.Timer(self.seconds, expire)
+        timer.daemon = True
+        self._timers.append(timer)
+        timer.start()
+
+    def cancel(self) -> None:
+        for timer in self._timers:
+            timer.cancel()
+
+
+def open_reasoner_response(request, timeout, deadline=None):
+    handlers = [urllib.request.ProxyHandler({}), NoReviewRedirect()]
+    if deadline is not None:
+        class Connection(http.client.HTTPConnection):
+            def connect(self):
+                super().connect()
+                deadline.watch(self.sock)
+
+        class Handler(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(Connection, req)
+        handlers.append(Handler())
+    return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
 
 
 def reasoner_ask(url: str):
     def ask(body: dict) -> dict:
         req = urllib.request.Request(url.rstrip("/") + "/run", data=rg.encode_reasoner_request(body), method="POST",
                                      headers={"content-type": "application/json"})
-        deadline = time.monotonic() + ANSWER_DEADLINE_S
+        deadline = AnswerDeadline(ANSWER_DEADLINE_S)
         try:
-            response = open_reasoner_response(
-                req, timeout=ANSWER_DEADLINE_S
-            )
-        except urllib.error.HTTPError as error:
-            response = error
-
-        with response as resp:
-            status = getattr(resp, "status", 200)
-            headers = getattr(resp, "headers", {})
-            data = bytearray()
-
-            try:
-                while len(data) <= MAX_ANSWER:
-                    chunk = resp.read(
-                        min(65536, MAX_ANSWER + 1 - len(data))
-                    )
-                    if not chunk:
-                        break
-                    data.extend(chunk)
-                    if time.monotonic() > deadline:       # a slow trickle never holds a review open past it
-                        raise MalformedAnswer(bytes(data[:MAX_ANSWER]), "response_deadline_exceeded")
-            except http.client.IncompleteRead as error:
-                data.extend(
-                    error.partial[:MAX_ANSWER + 1 - len(data)]
-                )
-                raise MalformedAnswer(
-                    bytes(data[:MAX_ANSWER]),
-                    "incomplete_http_response",
-                ) from None
-            except (OSError, http.client.HTTPException):
-                raise MalformedAnswer(
-                    bytes(data[:MAX_ANSWER]),
-                    "interrupted_http_response",
-                ) from None
-
-            if len(data) > MAX_ANSWER:
-                raise AnswerTooLarge(bytes(data[:MAX_ANSWER]))
-
-            raw = bytes(data)
-
-            # Framing first, for every status: only a body matching its single Content-Length is known to be whole.
-            lengths = headers.get_all("Content-Length", [])
-            transfers = headers.get_all("Transfer-Encoding", [])
-            encodings = headers.get_all("Content-Encoding", [])
-
-            if transfers or encodings or len(lengths) != 1:
-                raise MalformedAnswer(
-                    raw, "invalid_http_framing"
-                )
-
-            length = lengths[0]
-
-            if not length.isascii() or not length.isdecimal():
-                raise MalformedAnswer(
-                    raw, "invalid_content_length"
-                )
-
-            try:
-                expected = int(length)
-            except ValueError:
-                raise MalformedAnswer(
-                    raw, "invalid_content_length"
-                ) from None
-
-            if expected != len(raw):
-                raise MalformedAnswer(
-                    raw, "incomplete_http_response"
-                )
-
-            if status != 200:
-                raise MalformedAnswer(
-                    raw, "http_error_response"
-                )
-
-            try:
-                return strict_response_json(raw)
-            except (ValueError, RecursionError):
-                raise MalformedAnswer(raw) from None
+            return read_answer(req, deadline)
+        except Exception:
+            if deadline.expired.is_set():
+                raise MalformedAnswer(b"", "response_deadline_exceeded") from None
+            raise
+        finally:
+            deadline.cancel()
     return ask
+
+
+def read_answer(req, deadline: AnswerDeadline) -> dict:
+    try:
+        response = open_reasoner_response(
+            req, timeout=ANSWER_DEADLINE_S, deadline=deadline
+        )
+    except urllib.error.HTTPError as error:
+        response = error
+
+    with response as resp:
+        status = getattr(resp, "status", 200)
+        headers = getattr(resp, "headers", {})
+        data = bytearray()
+
+        try:
+            while len(data) <= MAX_ANSWER:
+                chunk = resp.read(
+                    min(65536, MAX_ANSWER + 1 - len(data))
+                )
+                if not chunk:
+                    break
+                data.extend(chunk)
+        except http.client.IncompleteRead as error:
+            data.extend(
+                error.partial[:MAX_ANSWER + 1 - len(data)]
+            )
+            raise MalformedAnswer(
+                bytes(data[:MAX_ANSWER]),
+                "incomplete_http_response",
+            ) from None
+        except (OSError, http.client.HTTPException):
+            raise MalformedAnswer(
+                bytes(data[:MAX_ANSWER]),
+                "interrupted_http_response",
+            ) from None
+
+        if len(data) > MAX_ANSWER:
+            raise AnswerTooLarge(bytes(data[:MAX_ANSWER]))
+
+        raw = bytes(data)
+
+        # Framing first, for every status: only a body matching its single Content-Length is known to be whole.
+        lengths = headers.get_all("Content-Length", [])
+        transfers = headers.get_all("Transfer-Encoding", [])
+        encodings = headers.get_all("Content-Encoding", [])
+
+        if transfers or encodings or len(lengths) != 1:
+            raise MalformedAnswer(
+                raw, "invalid_http_framing"
+            )
+
+        length = lengths[0]
+
+        if not length.isascii() or not length.isdecimal():
+            raise MalformedAnswer(
+                raw, "invalid_content_length"
+            )
+
+        try:
+            expected = int(length)
+        except ValueError:
+            raise MalformedAnswer(
+                raw, "invalid_content_length"
+            ) from None
+
+        if expected != len(raw):
+            raise MalformedAnswer(
+                raw, "incomplete_http_response"
+            )
+
+        if status != 200:
+            raise MalformedAnswer(
+                raw, "http_error_response"
+            )
+
+        try:
+            return strict_response_json(raw)
+        except (ValueError, RecursionError):
+            raise MalformedAnswer(raw) from None
 
 
 def handler(signer: Signer):
