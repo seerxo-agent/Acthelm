@@ -3163,7 +3163,7 @@ def test_complete_malformed_clears(k, tmp_path):
 
 
 
-@pytest.mark.parametrize("stall", ["body", "headers"])
+@pytest.mark.parametrize("stall", ["body", "headers", "connect"])
 def test_answer_deadline(monkeypatch, stall):
     """A reviewer trickling its headers or body is cut off at the whole-exchange deadline, even though every
     single socket read makes progress, and the answer counts as incomplete."""
@@ -3192,13 +3192,20 @@ def test_answer_deadline(monkeypatch, stall):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(rs, "ANSWER_DEADLINE_S", 1.0)
+    if stall == "connect":                  # connecting takes most of the deadline; the rest must still be bounded
+        connect = rs.http.client.HTTPConnection.connect
+
+        def slow_connect(self):
+            real_time.sleep(0.8)
+            connect(self)
+        monkeypatch.setattr(rs.http.client.HTTPConnection, "connect", slow_connect)
     started = real_time.monotonic()
     try:
         with pytest.raises(rs.MalformedAnswer) as error:
             rs.reasoner_ask(f"http://127.0.0.1:{server.server_port}")(
                 {"provider": "codex", "prompt": "p", "schema": {}, "timeout_s": 1, "max_turns": 1})
         assert error.value.reason == "response_deadline_exceeded" and error.value.reason in rs.INCOMPLETE_ANSWERS
-        assert real_time.monotonic() - started < 5
+        assert real_time.monotonic() - started < 1.6
     finally:
         stop.set()
         server.shutdown()

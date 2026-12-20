@@ -291,7 +291,11 @@ That covers:
 - any HTTP error status, which can follow a finished review whose
   answer was never returned;
 - one still arriving after the whole-exchange deadline (the review
-  timeout plus 60 seconds), which is cut off there.
+  timeout plus 60 seconds), which is cut off there. The deadline
+  covers connecting, sending the request, the headers and the body.
+  A watchdog shuts the connection down when it passes, so a slow
+  peer cannot extend it. Name resolution of the internal reasoner
+  host is bounded only by the resolver's own timeouts.
 
 An approval that cannot be recorded is not signed. Its marker is
 removed anyway, because an approval carries no claim.

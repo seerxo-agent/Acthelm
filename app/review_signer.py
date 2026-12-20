@@ -1022,7 +1022,10 @@ class AnswerDeadline:
     not read progress: a trickle of bytes or headers cannot hold the single review slot open past it."""
 
     def __init__(self, seconds: float):
-        self.seconds, self.expired, self._timers = seconds, threading.Event(), []
+        self.end, self.expired, self._timers = time.monotonic() + seconds, threading.Event(), []
+
+    def remaining(self) -> float:
+        return max(0.001, self.end - time.monotonic())
 
     def watch(self, sock) -> None:
         def expire():
@@ -1031,7 +1034,7 @@ class AnswerDeadline:
                 sock.shutdown(socket.SHUT_RDWR)       # a blocked recv returns at once
             except OSError:
                 pass
-        timer = threading.Timer(self.seconds, expire)
+        timer = threading.Timer(self.remaining(), expire)
         timer.daemon = True
         self._timers.append(timer)
         timer.start()
@@ -1046,6 +1049,7 @@ def open_reasoner_response(request, timeout, deadline=None):
     if deadline is not None:
         class Connection(http.client.HTTPConnection):
             def connect(self):
+                self.timeout = deadline.remaining()     # connecting spends the same deadline
                 super().connect()
                 deadline.watch(self.sock)
 
