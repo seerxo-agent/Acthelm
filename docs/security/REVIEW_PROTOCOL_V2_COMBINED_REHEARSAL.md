@@ -1,30 +1,287 @@
 # Combined V2 cutover rehearsal
 
-## Current evidence: not yet produced for this code
+The first section is the current evidence. It covers the implementation in this release: code commit
+`be378b1490a247dfd766c421c9c636d916b9a940` and tree `d4d68005c75e7e08868989ffed854058583b26cc`.
 
-This code changes `app/review_signer.py` after every candidate recorded below. The audit log's pending marker is now
-made durable before the reviewer is asked. It is removed only once nothing the reviewer said can be lost, and only a
-request that provably never reached the reviewer counts as unanswered without loss.
+Every section after "Historical records" is kept for traceability only. Those sections describe earlier candidates and
+earlier signer images, and none of them is evidence for this release.
 
-For this code, none of the following exists yet:
+## Current evidence: tested commit be378b1
 
-- a native signer image;
-- a vulnerability scan;
-- a native integration run, a coordinated rehearsal or an activation drill.
+### Identity
 
-They are to be added in a documentation-only commit on top of this code. Until then, nothing in this file is evidence
-for this release.
+| Item | Value |
+|---|---|
+| Base (production Sequence 15) | `d8342f76a7b80e8fbebd6999e1b140acfd370d79` |
+| Tested commit (also the signer image build commit) | `be378b1490a247dfd766c421c9c636d916b9a940` |
+| Tested tree | `d4d68005c75e7e08868989ffed854058583b26cc` |
+| Native signer image (linux/amd64) | `sha256:cabc78638bba081158151aa9590cc9afd6f01349ab2783addc342366fcdaad76` |
 
-Evidence for earlier code was bound in evidence commits that local review rejected, so it does not certify this
-release either:
+This release candidate is one evidence-only commit on top of the tested commit. That commit changes only files under
+`docs/`. The candidate can be checked by running `git diff --name-only be378b1490a247dfd766c421c9c636d916b9a940 <candidate>`, which lists only `docs/`
+paths. Every check below therefore applies to the release code exactly as it is.
 
-- 1e776b8 (image `sha256:0f893a07...d827`), in bbfa25c;
-- a5f3fb8 (image `sha256:7b09ba0d...0e28`), in 4bc299a.
+Since the earlier candidate f773309, the tested commit changes the signer in three ways:
+
+- A reviewer response whose `output` is null now keeps its whole envelope, sealed.
+- A rejection or invalid answer that cannot be sealed or recorded now fails closed, durably, until a founder-signed
+  recovery statement.
+- The audit log's pending marker is made durable before the reviewer is asked. It is removed only if the reviewer's
+  whole answer was durably recorded, or the request provably never reached the reviewer. A timeout, a cut-short
+  answer or unverifiable framing keeps it. One review runs at a time, and recovery is never applied over a review in
+  flight.
+
+These changes are documented in `REVIEW_PROTOCOL_V2_TRANSITION.md`, "Durable fail-closed audit failure".
+
+The full regression, the native build, smoke and integration, the vulnerability scan, the coordinated rehearsal, the
+activation drill and the production audit-log compatibility check all ran against this tested commit and this image,
+on 2026-12-20 (UTC).
+
+### Signer image build inputs
+
+The image was built natively on Linux x86_64 from the tested commit itself (`docs/security/evidence/signer-be378b1/`,
+assessed in `REVIEW_SIGNER_IMAGE_ASSESSMENT_1E776B8.md`). `BUILD_INPUTS.sha256` there lists these five inputs:
+
+| Build input | Blob | SHA256 |
+|---|---|---|
+| `Dockerfile` | `a2728e7a8fa5cf03d9b0a654e66e7bb40593b5fc` | `1748c7c5a68a550f405228a14a4e3aeab33f3404a98a76a7e51558d653cb68e5` |
+| `app/__init__.py` | `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391` | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `app/redact.py` | `0b72abecbe549a176e68f051fec085ca5071b289` | `55982df58de65d2d7a203f40b4b6445f55204fb7f160bd1964ac825c63239a53` |
+| `app/release_gateway.py` | `f503c5789c6465754d0bbb5caccde289e00c8d54` | `3ffaa21fa08627dcb343d2624b1e42fdf8a4b243ce01c8d0276cfdcfbfc2f0e0` |
+| `app/review_signer.py` | `b142f75f0d2143e0bc1f6eb6c863ab228e885177` | `508b190991cb3768e7742967c455662acd3b34790d96aeda4023a4bcb9d84ba9` |
+
+### Release source identities (tested commit)
+
+The table lists each runtime and release-tooling file that differs from the base, along with the unchanged signer and
+bundle inputs. "Changed" and "added" files carry an `index` line in the release diff, holding an abbreviated form of
+the blob. The complete inventory is in `evidence/current-be378b1/SOURCE_BLOBS.tsv`. It lists all 55 non-documentation
+paths that differ from the base, test files included, each with its full blob ID and SHA256.
+
+| File | Blob | SHA256 | Versus base |
+|---|---|---|---|
+| `app/__init__.py` | `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391` | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` | unchanged |
+| `app/redact.py` | `0b72abecbe549a176e68f051fec085ca5071b289` | `55982df58de65d2d7a203f40b4b6445f55204fb7f160bd1964ac825c63239a53` | unchanged |
+| `app/release_host.py` | `c115ce9c7812565cc7255a497e32a05550f4b589` | `ee0919175fd31fbb795526e6fae0e9e87a34d319cd3897344d8205efe37dfbd3` | unchanged |
+| `scripts/install-release-bundle.py` | `b312e34aa7a18fc3b929e576df2400d343550c9b` | `5177085d8917001bd5313afa5b3538ec1e3bb7b06cb889e68ef61674b7f5d80f` | unchanged |
+| `.github/workflows/python-tests.yml` | `1d41cc222c353daa48b08e794ab6f2641485ac49` | `d03c2ce7fbfef8d549260706a76960b9e8610fef679667a078c257f20b66dfcd` | changed |
+| `Dockerfile` | `a2728e7a8fa5cf03d9b0a654e66e7bb40593b5fc` | `1748c7c5a68a550f405228a14a4e3aeab33f3404a98a76a7e51558d653cb68e5` | changed |
+| `docker-compose.yml` | `22dd9cbbbee608051d60408b9482d84a82f152d6` | `075bf3956c9a6e8959760c3f741e75b36b38575f71bcfc355f9605df02e9ab9a` | changed |
+| `app/providers.py` | `39ca99642788c540b97a778e593eb0cfb87c2f93` | `0dc6e8ef8f86832f631de57330430992d1a2401b473793ea19d9e89e0f050a69` | changed |
+| `app/reasoner.py` | `5d043278c11e0875ab0ecedb9e775789160d67ae` | `d63129552bf865fdaf48b6e59a91d913ec2c84681fe6f65b3b98cb2c856e7c03` | changed |
+| `app/release_gateway.py` | `f503c5789c6465754d0bbb5caccde289e00c8d54` | `3ffaa21fa08627dcb343d2624b1e42fdf8a4b243ce01c8d0276cfdcfbfc2f0e0` | changed |
+| `app/release_gateway_service.py` | `d723b57180b64239e6a35434783f78e0456494e0` | `f73050d62bc024a4d5b2a481e44dd8a241f3835e39b59c76455ca14aa1aa6318` | changed |
+| `app/review_signer.py` | `b142f75f0d2143e0bc1f6eb6c863ab228e885177` | `508b190991cb3768e7742967c455662acd3b34790d96aeda4023a4bcb9d84ba9` | changed |
+| `scripts/activate-review-signer.py` | `9778ec35e24b0d31ce47c16528f68901e1bf4333` | `9e79684199df6b825c30d8106c17350eb0a641ee5e3c293e4315c1459b93abd3` | added |
+| `scripts/audit_boundary.py` | `c30ce768691cad99620b614ad344a1909a8a08d8` | `3e7136a9c2961fca659c9d0c58954abe7134b29a0b97d5cf03b887a488ce61ac` | added |
+| `scripts/check-signer-cutover.py` | `5a9ad72f97d727b615357369b7647de372c1b716` | `cd664be386ff62f0c06c91ab7d9c64af43ca98486320b6044c502796ceb2241e` | added |
+| `scripts/read-review-findings.py` | `140faa2797bd5861ccf04148194938874c4f4a4c` | `057945638c274d1d58c6010e3fecd6fedee9cf5555b9a0dbc47f30f0a66d7714` | added |
+| `scripts/rehearse-review-bundles.py` | `e0b1af257657c942d30476b6814a1b786f81fff3` | `6b67ffc1df2e33646a7256c81c802ef9926ddd80735c818ce9edaad7eee23bf0` | added |
+| `scripts/rehearse-review-signer.py` | `c4d942df992250fd6e6139b7c5537af4af842474` | `7a39d31d23b3e51bd34b8e9903babfb08b14b10bd5d32e78be592ca750ad3749` | added |
+| `scripts/verify-review-signer.py` | `7ac9f253245988352cc82966ce02ef04adcde143` | `16645277285fc0efc59d3aba5a8409e6df6730221d456f0de3904fa78938f15f` | added |
+| `scripts/verify-signer-provenance.py` | `b67b976e0b9a46bef37a9a98b131bd0b077b34e0` | `99ccdce1d8f266e4085bd6bccf029eeb4270bad757d1e1fd726fa80c876ef4d2` | added |
+
+### Full regression (tested commit)
+
+Evidence is in `evidence/current-be378b1/final-suite/`. `EVIDENCE.sha256` there binds `CANDIDATE`, `TREE` and
+`pytest.log` (SHA256 `a4bb9c54a861e2b1b2afbd128a63d2cbb4da692f2ec8dbdf2b6a8abdc1eb52a7`).
+
+```text
+5083 passed, 215 skipped, 2 xfailed, 1 warning in 1126.77s (0:18:46)
+```
+
+### GitHub Actions on the exact tested commit
+
+All four workflows ran on the `pull_request` event with head `be378b1490a247dfd766c421c9c636d916b9a940`, and each concluded `success`. The record is in
+`evidence/current-be378b1/ci/github-actions-runs.json`.
+
+| Workflow | Run ID | Conclusion |
+|---|---|---|
+| `frontend` | 50641578484 | success |
+| `python-tests` | 50641578468 | success |
+| `secret-scan` | 50641578580 | success |
+| `workflow-lint` | 50641578465 | success |
+
+### Native signer integration (Linux x86_64, the image above)
+
+The harness is `scripts/rehearse-review-signer.py` at the tested commit (blob
+`c4d942df992250fd6e6139b7c5537af4af842474`). It ran on Linux x86_64 in an isolated container (no network,
+read-only, all capabilities dropped) with disposable keys. The evidence is in
+`evidence/current-be378b1/native-integration/`.
+
+The log contains no commit, image or timestamp, so its text is deterministic: it is byte-identical to the integration
+logs of earlier candidates, and its hash alone does not identify a run. `NATIVE_INTEGRATION.sha256` binds this run's
+`CANDIDATE` (the tested commit), its `IMAGE_ID` (the image above), the harness and the log:
+
+```text
+c3210a4f53b529f28087e65d886afea9a29eff542d1602c5d50b1601722998d6  CANDIDATE
+9abe251f558026d0de32c52815524e58018ee4f3bfc382345d7d4f604fd6d42a  IMAGE_ID
+7a39d31d23b3e51bd34b8e9903babfb08b14b10bd5d32e78be592ca750ad3749  rehearse-review-signer.py
+6204fc6fa5de16b8d53230dbc8e8c45d7fccfd349b5f1e73e446893dbc527a58  native-integration.log
+```
+
+```text
+LEGACY PACKET REFUSAL: PASS
+NONCE TRANSITION REFUSAL: PASS
+NONCE TRANSITION RECOVERY: PASS
+SIGNED V2 APPROVAL: PASS
+NONCE REPLAY REFUSAL: PASS
+SIGNED REJECTION ENFORCEMENT: PASS
+INVALID OUTPUT REFUSAL: PASS
+FOUNDER AND OPERATOR EXACT RECOVERY: PASS
+TAMPER AND UNAUTHORIZED RECIPIENT REFUSAL: PASS
+UNKNOWN-FORMAT SECRET ABSENT FROM LOG: PASS
+LOG CONFIDENTIALITY: PASS
+SIGNER INTEGRATION REHEARSAL: PASS
+```
+
+That is 12 of 12. The run ran detached on the host, as a transient systemd unit.
+
+### Coordinated cutover (base `d8342f76` to the tested commit)
+
+The harness is `scripts/rehearse-review-bundles.py` at the tested commit (SHA256 `6b67ffc1df2e33646a7256c81c802ef9926ddd80735c818ce9edaad7eee23bf0`). It ran in an isolated
+ARM Linux VM with systemd as PID 1, using the image above under amd64 emulation. Its input is a fixture pack holding
+exactly the base and tested commits (pack SHA256 `abdfe120b03b09302b000f21391032fc0b8c574795fea75e93abd3541c2b850a`). The harness runs the candidate tree's own
+`scripts/install-release-bundle.py`, `scripts/verify-review-signer.py` and `scripts/rehearse-review-signer.py`.
+
+`PREPARED.sha256` binds the inputs before the run, and `COORDINATED_REHEARSAL.sha256` binds `PREPARED.sha256` and the
+log after it. Log SHA256: `8d5e59ad664c9283d91cf0965e1328e4da18c4722c31866237706d0a5d3eb8c1`.
+
+```text
+V1 BASELINE BUNDLES: PASS
+REAL SYSTEMD FENCE: PASS
+INTERRUPTED MIXED STATE: PASS
+FORWARD RECOVERY: PASS
+EXACT BUNDLE SOURCE PARITY: PASS
+LEDGER PRESERVATION: PASS
+WRONG SIGNER BLOCKED: PASS
+LEGACY PACKET REFUSAL: PASS
+NONCE TRANSITION REFUSAL: PASS
+NONCE TRANSITION RECOVERY: PASS
+SIGNED V2 APPROVAL: PASS
+NONCE REPLAY REFUSAL: PASS
+SIGNED REJECTION ENFORCEMENT: PASS
+INVALID OUTPUT REFUSAL: PASS
+FOUNDER AND OPERATOR EXACT RECOVERY: PASS
+TAMPER AND UNAUTHORIZED RECIPIENT REFUSAL: PASS
+UNKNOWN-FORMAT SECRET ABSENT FROM LOG: PASS
+LOG CONFIDENTIALITY: PASS
+SIGNER INTEGRATION REHEARSAL: PASS
+COORDINATED ACCEPTANCE: PASS
+SCHEDULING RESTORATION: PASS
+BUNDLE REHEARSAL: PASS
+```
+
+That is 22 of 22, with source parity reported for `be378b1490a247dfd766c421c9c636d916b9a940`.
+
+### Activation drill (disposable VM, the image above)
+
+`evidence/current-be378b1/activation-drill/drill.py` runs the tested commit's own `scripts/activate-review-signer.py`,
+including its real `check-signer-cutover.py` preflight, `verify-signer-provenance.py` and `audit_boundary.py`. It runs
+them against production paths in a disposable ARM Linux VM (systemd, amd64 images under emulation), with disposable
+founder, reviewer, gateway and audit keys:
+
+- a founder-signed policy;
+- an applied ledger fixture;
+- the maintenance fence;
+- a running previous signer;
+- a findings log holding two V1-format records.
+
+It then checks the activated signer and the offline reader against the resulting log. `ACTIVATION_DRILL.sha256`
+binds `PREPARED.sha256` (the drill, the expired test certificate and the fixture pack) and the log. Log SHA256:
+`cda68df67da631cafadab5770996aa12a5448ff6ad31e3739234cd6e557d65c9`.
+
+```text
+RELEASE HOST FIXTURE (APPLIED, BUNDLES INSTALLED, FENCED): PASS
+ACTIVATION WITHOUT AUDIT RECIPIENT REFUSED, OLD SIGNER UNTOUCHED: PASS
+ACTIVATION WITH A SIGNED BUT EXPIRED RECIPIENT REFUSED, OLD SIGNER UNTOUCHED: PASS
+SIGNED PROVENANCE: PASS
+EXACT RUNTIME IMAGE: PASS
+SOURCE PARITY: PASS
+SIGNER CUTOVER PREFLIGHT: PASS
+HISTORICAL AUDIT BOUNDARY: CAPTURED
+REAL ACTIVATION WRAPPER WITH REAL PREFLIGHT AND LEGACY FENCE: PASS
+NEW SIGNER RUNNING, OLD RETAINED STOPPED, FENCE, LEDGER AND V1 LOG UNCHANGED: PASS
+NEW NONCE STORE FENCE OBSERVED, THEN SIGNED APPROVE AND REJECT VERIFIED: PASS
+V1 BOUNDARY CAPTURED; READER: V1 REDACTED PREFIX + V2 SEALED ANSWER, FOUNDER AND OPERATOR: PASS
+SIGNER CONTAINER RESTART KEEPS DURABLE STATE: PASS
+ACTIVATION DRILL: PASS
+```
+
+The drill covers:
+
+- activation refusal with no recipient and with a signed but expired recipient;
+- the real wrapper, through signed provenance, the 601-second legacy fence and V1 boundary capture;
+- the previous signer retained and stopped;
+- the fence, ledger and V1 log unchanged;
+- the new nonce store's startup refusal;
+- signed APPROVE and REJECT, verified by the gateway code;
+- the offline reader reading the V1 prefix as redacted and the sealed V2 answer, for both founder and operator;
+- durable state across a container restart.
+
+The drill harness is byte-identical to the one used for the rejected earlier code 1e776b8. It runs outside the
+repository and is committed here as evidence tooling. This run is its first on this code, from a VM whose drill paths
+were reset.
+
+### Production audit-log compatibility (read-only)
+
+`evidence/current-be378b1/audit-compatibility/production-audit-compatibility.txt` records a read-only check on the
+production host:
+
+- The live findings log holds 49 V1 records, with no torn tail, no pending marker and no `answer_not_sealed` or
+  recovery record.
+- The tested commit's `audit_boundary.describe_prefix` accepts all 49 records.
+- The image above, isolated and run on a root-only temporary copy, validates the log without an audit failure.
+
+No record content was printed or copied off the host.
+
+### Evidence artifact inventory
+
+All of these files are under `docs/security/evidence/current-be378b1/` and are text. `MANIFEST.sha256` covers each of
+them. The image evidence is in `docs/security/evidence/signer-be378b1/`.
+
+| Artifact | Content |
+|---|---|
+| `SOURCE_BLOBS.tsv` | All 55 non-documentation paths that differ from the base, with blob and SHA256 |
+| `final-suite/` | `CANDIDATE`, `TREE`, `pytest.log`, `EVIDENCE.sha256` |
+| `ci/github-actions-runs.json` | The four GitHub Actions runs on the tested commit |
+| `native-integration/` | `CANDIDATE`, `IMAGE_ID`, `native-integration.log`, `NATIVE_INTEGRATION.sha256` |
+| `coordinated/` | `BASE`, `CANDIDATE`, `TREE`, `IMAGE_ID`, `vm-rehearsal.sh`, `coordinated-rehearsal.log`, `PREPARED.sha256`, `COORDINATED_REHEARSAL.sha256` |
+| `activation-drill/` | `drill.py`, `expired.crt` (a public test certificate, expired 2020), `activation-drill.log`, `PREPARED.sha256`, `ACTIVATION_DRILL.sha256` |
+| `audit-compatibility/` | `production-audit-compatibility.txt` |
+
+Some artifacts are deliberately not committed:
+
+- The fixture pack: it can be rebuilt from the two commits, and its hash is recorded above.
+- The image archive and the full vulnerability report: both are referenced by hash in
+  `signer-be378b1/PROVENANCE_ARTIFACTS.sha256`.
+
+No private keys, credentials, production audit records or production logs are part of this evidence.
+
+### Scope and limitations
+
+- No rehearsal ran a production apply or a live production signer replacement. The native build, smoke and
+  integration ran on the production host only inside isolated containers, with disposable keys and no production
+  service, signer, ledger or timer touched.
+- The coordinated rehearsal and the activation drill ran on ARM Linux, with the amd64 image under emulation.
+- The durable fail-closed state, the crash window and the founder recovery are exercised by the full regression
+  (`tests/test_review_signer.py`, `tests/test_read_review_findings.py`). No rehearsal forces a real CMS
+  encryption failure or a crash inside the image.
+- The CMS resource measurement in `REVIEW_SIGNER_IMAGE_ASSESSMENT_FEADBC6.md` was taken on the earlier image. The
+  functions it exercised (`raw_answer`, `seal_answer`, `_certificates`) are byte-identical in the tested commit (checked
+  function by function), but it was not repeated on this image.
+- Signed provenance for this image, the founder's CVE risk acceptance, the production binding review and production
+  activation are produced only during the production release. They remain mandatory and are not claimed here.
 
 ## Historical records (earlier candidates; not evidence for this release)
 
 The sections below describe earlier candidates and earlier signer images. Each lists the tested commit and image it
-covered. None of them covers this code.
+covered. None of them covers the tested commit or the image above.
+
+Evidence for two later candidates is not repeated here. It was recorded in evidence commits that local review
+rejected:
+
+- 1e776b8 (image `sha256:0f893a07...d827`), in bbfa25c;
+- a5f3fb8 (image `sha256:7b09ba0d...0e28`), in 4bc299a.
 
 ## Historical record: tested commit f773309 (does not certify this release)
 
@@ -39,7 +296,7 @@ covered. None of them covers this code.
 | Native signer image (linux/amd64) | `sha256:6a07a9dd162b04746c70b5fb5c4fe77d84e6a24a6f1d1f66a55cc343a1ec8a97` |
 
 Candidate d5bf283 was one evidence-only commit on top of this tested commit. It was rejected by local review. That commit changes this file and adds
-files under `docs/security/evidence/current-f773309/`. It changes nothing outside `docs/`. The candidate can be checked
+files under `docs/security/evidence/historical-f773309/`. It changes nothing outside `docs/`. The candidate can be checked
 by running `git diff --name-only f773309279d65247f71f497ae79ace0364e3f2e4 <candidate>`, which lists only `docs/` paths.
 These checks applied to f773309 and its image only.
 
@@ -51,7 +308,7 @@ and this image, on 2026-12-17 (UTC).
 The image was built from `feadbc6`. Its five build inputs are blob-identical at the tested commit. Between `feadbc6`
 and `f773309`, the only non-test, non-documentation change is `scripts/read-review-findings.py`, the offline audit
 reader. That file is not part of the image. The build inputs are recorded in `evidence/signer-feadbc6/BUILD_INPUTS.sha256`. The comparison is
-in `evidence/current-f773309/BUILD_INPUT_PARITY.txt`.
+in `evidence/historical-f773309/BUILD_INPUT_PARITY.txt`.
 
 | Build input | Blob (at `feadbc6` and `f773309`) | SHA256 |
 |---|---|---|
@@ -68,7 +325,7 @@ image are recorded in `REVIEW_SIGNER_IMAGE_ASSESSMENT_FEADBC6.md` and `evidence/
 
 The table lists each runtime and release-tooling file that differs from the base, along with the unchanged signer
 inputs. "Changed" means that the release diff carries an `index` line, holding an abbreviated form of the blob. The
-complete inventory is in `evidence/current-f773309/SOURCE_BLOBS.tsv`. It lists all 55 non-documentation paths that
+complete inventory is in `evidence/historical-f773309/SOURCE_BLOBS.tsv`. It lists all 55 non-documentation paths that
 differ from the base, test files included, each with its full blob ID and SHA256.
 
 | File | Blob | SHA256 | Versus base |
@@ -97,7 +354,7 @@ differ from the base, test files included, each with its full blob ID and SHA256
 #### Full regression (tested commit)
 
 The full suite ran on macOS (Python 3.12) with the delivery virtual environment. Evidence is in
-`evidence/current-f773309/final-suite/`, and `EVIDENCE.sha256` there binds `CANDIDATE`, `TREE` and `pytest.log`.
+`evidence/historical-f773309/final-suite/`, and `EVIDENCE.sha256` there binds `CANDIDATE`, `TREE` and `pytest.log`.
 
 `pytest.log` SHA256: `82ae9b480374489334f4fd488a00467be27d04e20457f7b392c97f59387d8d16`
 
@@ -108,7 +365,7 @@ The full suite ran on macOS (Python 3.12) with the delivery virtual environment.
 #### GitHub Actions on the exact tested commit
 
 All four workflows ran on the `pull_request` event with head `f773309279d65247f71f497ae79ace0364e3f2e4`, and each
-concluded `success`. The record is in `evidence/current-f773309/ci/github-actions-runs.json`.
+concluded `success`. The record is in `evidence/historical-f773309/ci/github-actions-runs.json`.
 
 | Workflow | Run ID | Conclusion |
 |---|---|---|
@@ -121,7 +378,7 @@ concluded `success`. The record is in `evidence/current-f773309/ci/github-action
 
 The integration harness is `scripts/rehearse-review-signer.py` at the tested commit (blob
 `c4d942df992250fd6e6139b7c5537af4af842474`). It ran natively on Linux x86_64 against image `sha256:6a07a9dd…8a97`. The
-evidence is in `evidence/current-f773309/native-integration/`.
+evidence is in `evidence/historical-f773309/native-integration/`.
 
 The log contains no commit, image or timestamp, so its text is deterministic. This log is byte-identical to the
 historical 9e05848 integration log recorded below (SHA256 `6204fc6f…`), and its hash alone does not identify a run. The
@@ -162,7 +419,7 @@ emulation. Its input is a fixture pack containing exactly the base and tested co
 pack before it starts. It then runs the candidate tree's own `scripts/install-release-bundle.py`,
 `scripts/verify-review-signer.py` and `scripts/rehearse-review-signer.py`, taken from the pack by `git show`.
 
-The evidence is in `evidence/current-f773309/coordinated/`. `PREPARED.sha256` binds the `BASE`, `CANDIDATE`, `TREE`
+The evidence is in `evidence/historical-f773309/coordinated/`. `PREPARED.sha256` binds the `BASE`, `CANDIDATE`, `TREE`
 and `IMAGE_ID` files, the pack, the harness and the VM wrapper before the run. `COORDINATED_REHEARSAL.sha256` binds
 `PREPARED.sha256` and the log after the run.
 
@@ -199,7 +456,7 @@ That is 22 of 22. The log also records the image's source-parity check against t
 
 #### Evidence artifact inventory
 
-All of these files are under `docs/security/evidence/current-f773309/` and are text. `MANIFEST.sha256` covers each of
+All of these files are under `docs/security/evidence/historical-f773309/` and are text. `MANIFEST.sha256` covers each of
 them.
 
 | Artifact | Content |
