@@ -98,6 +98,11 @@ MIN_RECIPIENTS = 2
 MAX_RESPONSE_JSON_DEPTH = 64
 
 
+# A response cut short: what the reviewer sent was not all received, so recording the prefix does not end the block.
+INCOMPLETE_ANSWERS = frozenset({"incomplete_http_response", "interrupted_http_response"})
+LOST_ANSWER = "; part of the answer was not received: reviews are blocked until a founder audit recovery"
+
+
 class MalformedAnswer(ValueError):
     """A bounded response was received but could not be decoded."""
 
@@ -702,8 +707,9 @@ class Signer:
             kept = self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
                                         "verdict": "INVALID", "packet_sha256": None},
                                raw_answer(error.prefix, "response_too_large_prefix"), None)
+            self.safe_to_clear = False               # only its prefix was read: the rest of the answer is lost
             return 502, {"error": "the reviewer's answer is too large; nothing signed"
-                                  + ("" if kept else "; the answer could not be recorded")}
+                                  + ("" if kept else "; the answer could not be recorded") + LOST_ANSWER}
         except MalformedAnswer as error:
             kept = self.record(
                 packet,
@@ -713,13 +719,17 @@ class Signer:
                 raw_answer(error.raw, error.reason),
                 None,
             )
+            incomplete = error.reason in INCOMPLETE_ANSWERS
+            if incomplete:
+                self.safe_to_clear = False           # the prefix is recorded; the rest of the answer is lost
             return 502, {
                 "error": "malformed reviewer response; nothing signed"
                 + ("" if kept else "; the invalid answer could not be recorded")
+                + (LOST_ANSWER if incomplete else "")
             }
         except Exception as error:   # no verdict received, nothing signed
-            # Only a request that provably never left (no connection) can have produced no answer. Any later failure
-            # (a timeout or reset while waiting) may follow a finished review: the marker stays, as for a lost answer.
+            # The marker clears only when the whole answer is durably recorded or the request provably never left (no
+            # connection). Any later failure (a timeout or reset while waiting) may follow a finished review.
             self.safe_to_clear = not_delivered(error)
             return 502, {"error": f"reviewer unreachable: {type(error).__name__}"
                                   + ("" if self.safe_to_clear else "; the reviewer may have answered: reviews are blocked "

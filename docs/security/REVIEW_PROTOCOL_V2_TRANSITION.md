@@ -277,8 +277,12 @@ lost:
 - the request never reached the reviewer (the connection was refused,
   or the reasoner's name did not resolve);
 - an approval was received (it carries no claim);
-- a rejection or invalid answer was durably recorded, either sealed
-  or as its answer_not_sealed record.
+- a rejection or invalid answer was received whole and durably
+  recorded, either sealed or as its answer_not_sealed record.
+
+An answer cut short (an interrupted or incomplete response, or one
+over the size limit, read only up to it) has its received prefix
+recorded. The marker stays, because the rest of the answer is lost.
 
 The audit transaction completes before anything is signed.
 

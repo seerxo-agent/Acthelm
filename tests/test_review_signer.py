@@ -2875,7 +2875,8 @@ def test_real_http_invalid_2f5f78ca5a(
         assert "PRIVATE_SOURCE_SENTINEL" not in stored
         assert "PRIVATE_SOURCE_SENTINEL" not in json.dumps(answer)
 
-        assert not log.with_name(log.name + ".pending").exists()
+        # A cut-short response keeps the marker: the rest of the answer was not received.
+        assert log.with_name(log.name + ".pending").exists() == (reason in rs.INCOMPLETE_ANSWERS)
 
     finally:
         server.shutdown()
@@ -3118,3 +3119,33 @@ def test_second_instance_no_recovery(k, tmp_path):
     assert (tmp_path / "findings.jsonl.pending").exists()
     assert "audit_recovery" not in log.read_text()
     os.close(first.nonce_owner)
+
+
+@pytest.mark.parametrize("error", [rs.MalformedAnswer(b'{"verdict":"REJ', "interrupted_http_response"),
+                                   rs.MalformedAnswer(b'{"verdict":"REJ', "incomplete_http_response"),
+                                   rs.AnswerTooLarge(b'{"verdict":"REJECT"')], ids=["interrupted", "incomplete", "large"])
+def test_partial_answer_blocks(k, tmp_path, error):
+    """Only part of the answer arrived: its prefix is recorded, and every later load refuses until recovery."""
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    assert s.handle(request(k))[0] == 200
+    s.ask = lambda body: (_ for _ in ()).throw(error)
+    status, answer = s.handle(request(k, packet(nonce="cd" * 16)))
+    assert status == 502 and "founder audit recovery" in answer["error"]
+    assert json.loads(log.read_text().splitlines()[-1])["verdict"] == "INVALID"
+    restarted, reasoner = signer(k, Reasoner(), findings_log=str(log)), Reasoner()
+    restarted.ask = reasoner
+    assert restarted.handle(request(k, packet(nonce="ef" * 16)))[0] == 503 and reasoner.calls == []
+    recovered = signer(k, Reasoner(), findings_log=str(log), audit_recovery=_recovery(k, tmp_path, log))
+    assert recovered.handle(request(k, packet(nonce="12" * 16)))[0] == 200
+
+
+def test_complete_malformed_clears(k, tmp_path):
+    """A malformed answer read to its end is recorded whole: nothing is lost and the next review proceeds."""
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    s.ask = lambda body: (_ for _ in ()).throw(rs.MalformedAnswer(b"not json", "malformed_response"))
+    assert s.handle(request(k))[0] == 502
+    assert not (tmp_path / "findings.jsonl.pending").exists()
+    s.ask = Reasoner()
+    assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 200
