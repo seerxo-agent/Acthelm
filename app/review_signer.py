@@ -38,7 +38,7 @@ rejection or invalid answer that cannot be sealed leaves its answer_not_sealed r
 or any crash or restart while a review is in flight, leaves the marker. Either refuses every later review (503) across
 restarts, whatever the recipients become. Only a founder
 SSH signature (NS_AUDIT_RECOVERY) over {"action": "resolve-audit-failure", "findings_log_sha256": <sha256 of the
-whole log as it is>}, installed as AUDIT_RECOVERY and AUDIT_RECOVERY + ".sig", ends it: the signer appends the
+whole log as it is>, "pending_marker_sha256": <sha256 of the pending marker as it is, or null>}, installed as AUDIT_RECOVERY and AUDIT_RECOVERY + ".sig", ends it: the signer appends the
 statement and signature to the log, where every later load verifies them again against the bytes before them, and
 removes the marker. It acknowledges the failure; the lost answer stays lost (the reader still reports it).
 
@@ -61,6 +61,7 @@ import hashlib
 import http.client
 import json
 import os
+import secrets
 import socket
 import socketserver
 import stat
@@ -484,7 +485,7 @@ class Signer:
                         return False
                     if "audit_recovery" in record:
                         if set(record) != {"audit_recovery"} or not self._recovery_valid(
-                                record["audit_recovery"], prefix.hexdigest()):
+                                record["audit_recovery"], prefix.hexdigest(), recorded=True):
                             return False
                         failure = False
                     elif isinstance(record.get("findings"), list) and "answer_not_sealed" in record["findings"]:
@@ -504,8 +505,13 @@ class Signer:
         except (OSError, ValueError, RecursionError):
             return False
 
-    def _recovery_valid(self, recovery, log_sha256: str) -> bool:
-        """A founder-signed statement resolving the audit failures in exactly the log whose sha256 is given."""
+    def _recovery_valid(self, recovery, log_sha256: str, marker_sha256: str | None = None, *,
+                        recorded: bool = False) -> bool:
+        """A founder-signed statement resolving the audit failures in exactly the log whose sha256 is given, and in
+        exactly the pending marker whose sha256 is given (None: no marker). Each marker holds a fresh random value,
+        so a statement signed for one state never clears a later crash the founder has not seen. A statement already
+        in the log (recorded) is checked against the bytes before it; the marker it named is gone, so only its form
+        is checked."""
         if not (isinstance(recovery, dict) and set(recovery) == {"statement", "signature"}
                 and isinstance(recovery["statement"], str) and isinstance(recovery["signature"], str)
                 and self.audit[2]):
@@ -514,8 +520,18 @@ class Signer:
             statement = json.loads(recovery["statement"])
         except ValueError:
             return False
-        return (statement == {"action": AUDIT_RECOVERY_ACTION, "findings_log_sha256": log_sha256}
-                and rg.verify(recovery["statement"].encode(), recovery["signature"], self.audit[2],
+        if not (isinstance(statement, dict)
+                and set(statement) == {"action", "findings_log_sha256", "pending_marker_sha256"}
+                and statement["action"] == AUDIT_RECOVERY_ACTION and statement["findings_log_sha256"] == log_sha256):
+            return False
+        named = statement["pending_marker_sha256"]
+        if recorded:
+            if not (named is None or (isinstance(named, str) and len(named) == 64
+                                      and all(c in "0123456789abcdef" for c in named))):
+                return False
+        elif named != marker_sha256:
+            return False
+        return (rg.verify(recovery["statement"].encode(), recovery["signature"], self.audit[2],
                               NS_AUDIT_RECOVERY))
 
     def _apply_audit_recovery(self) -> None:
@@ -540,7 +556,10 @@ class Signer:
             os.lseek(fd, 0, os.SEEK_SET)
             with os.fdopen(os.dup(fd), "rb") as stream:
                 current = _stream_sha256(stream)
-            if not self._recovery_valid(recovery, current):
+            marker = self._findings_pending_sha256() if pending else None
+            if pending and marker is None:
+                return
+            if not self._recovery_valid(recovery, current, marker):
                 return
             if not pending:
                 self._begin_findings_transaction()
@@ -587,6 +606,20 @@ class Signer:
             self.findings_log.name + ".pending"
         )
 
+    def _findings_pending_sha256(self) -> str | None:
+        """The pending marker's sha256 (bounded read, never through a link), or None if it cannot be read safely."""
+        try:
+            fd = os.open(self._findings_pending(), os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return None
+        try:
+            data = os.read(fd, 4097)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        return hashlib.sha256(data).hexdigest() if len(data) <= 4096 else None
+
     def _findings_pending_exists(self) -> bool:
         try:
             self._findings_pending().lstat()
@@ -614,7 +647,9 @@ class Signer:
             0o600,
         )
         try:
-            _write_all(fd, b"audit transaction pending\\n")
+            # A fresh random value: the founder's recovery statement names this marker's sha256, so it resolves
+            # exactly this crash and no later one.
+            _write_all(fd, f"audit transaction pending {secrets.token_hex(32)}\n".encode())
         finally:
             os.close(fd)
         self._sync_findings_directory()

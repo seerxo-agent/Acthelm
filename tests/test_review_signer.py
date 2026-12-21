@@ -2894,10 +2894,14 @@ def test_real_http_invalid_2f5f78ca5a(
 
 
 def _recovery(k, tmp_path, log, signed_by="founder"):
-    """The founder's statement over the log exactly as it is now, installed as the signer reads it."""
+    """The founder's statement over the log and the pending marker exactly as they are now, installed as the signer
+    reads it."""
     path = tmp_path / "audit-recovery.json"
+    marker = log.with_name(log.name + ".pending")
     statement = json.dumps({"action": rs.AUDIT_RECOVERY_ACTION,
-                            "findings_log_sha256": hashlib.sha256(log.read_bytes()).hexdigest()}).encode()
+                            "findings_log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
+                            "pending_marker_sha256": hashlib.sha256(marker.read_bytes()).hexdigest()
+                            if marker.exists() else None}).encode()
     path.write_bytes(statement)
     (tmp_path / "audit-recovery.json.sig").write_text(rg.sign(statement, k[signed_by][0], rs.NS_AUDIT_RECOVERY))
     return str(path)
@@ -3065,6 +3069,44 @@ def test_crash_after_answer(k, tmp_path, monkeypatch, at):
     assert reasoner.calls == []
     recovered = signer(k, Reasoner(), findings_log=str(log), audit_recovery=_recovery(k, tmp_path, log))
     assert recovered.handle(request(k, packet(nonce="12" * 16)))[0] == 200
+
+
+def test_a_statement_signed_before_a_crash_never_clears_it(k, tmp_path, monkeypatch):
+    """A statement names the exact pending marker, and every marker holds a fresh random value: a statement signed
+    while nothing was lost stays dormant and never clears a later crash the founder has not seen."""
+    log = tmp_path / "findings.jsonl"
+    s = signer(k, Reasoner(), findings_log=str(log))
+    assert s.handle(request(k))[0] == 200
+    dormant = _recovery(k, tmp_path, log)                      # signed over a healthy log
+    s.ask = Reasoner(verdict="REJECT")
+    with monkeypatch.context() as m:
+        m.setattr(s, "record", lambda *a, **kw: (_ for _ in ()).throw(_Crash()))
+        with pytest.raises(_Crash):
+            s.handle(request(k, packet(nonce="cd" * 16)))      # a rejection is lost; the log bytes are unchanged
+    marker = tmp_path / "findings.jsonl.pending"
+    assert marker.exists()
+    restarted = signer(k, Reasoner(), findings_log=str(log), audit_recovery=dormant)
+    assert restarted.handle(request(k, packet(nonce="ef" * 16)))[0] == 503
+    assert marker.exists()
+    seen = signer(k, Reasoner(), findings_log=str(log), audit_recovery=_recovery(k, tmp_path, log))
+    assert seen.handle(request(k, packet(nonce="12" * 16)))[0] == 200     # the founder signed for this crash
+    assert not marker.exists()
+
+
+def test_each_pending_marker_is_unique(k, tmp_path, monkeypatch):
+    log = tmp_path / "findings.jsonl"
+    seen = set()
+    for nonce in ("cd", "ef"):
+        s = signer(k, Reasoner(), findings_log=str(log))
+        s.ask = Reasoner(verdict="REJECT")
+        with monkeypatch.context() as m:
+            m.setattr(s, "record", lambda *a, **kw: (_ for _ in ()).throw(_Crash()))
+            with pytest.raises(_Crash):
+                s.handle(request(k, packet(nonce=nonce * 16)))
+        marker = tmp_path / "findings.jsonl.pending"
+        seen.add(marker.read_bytes())
+        marker.unlink()                                       # test only: start the next review from a clean state
+    assert len(seen) == 2
 
 
 @pytest.mark.parametrize("error", [ConnectionRefusedError(), urllib.error.URLError(ConnectionRefusedError()),

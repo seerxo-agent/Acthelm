@@ -466,7 +466,8 @@ def test_audit_recovery_record(reader, tmp_path, capsys):
     import hashlib
     failure = json.dumps(record(findings=["SECURITY", "answer_not_sealed"])).encode() + b"\n"
     statement = json.dumps({"action": "resolve-audit-failure",
-                            "findings_log_sha256": hashlib.sha256(failure).hexdigest()})
+                            "findings_log_sha256": hashlib.sha256(failure).hexdigest(),
+                            "pending_marker_sha256": None})
     recovery = json.dumps({"audit_recovery": {"statement": statement, "signature": "sig"}}).encode() + b"\n"
     log = tmp_path / "findings.jsonl"
     log.write_bytes(failure + recovery)
@@ -476,3 +477,19 @@ def test_audit_recovery_record(reader, tmp_path, capsys):
     log.write_bytes(recovery + failure)               # bound to other bytes than the ones before it
     assert reader(str(log), "unused") == 1
     assert "record 1: audit recovery does not bind" in capsys.readouterr().err
+    for shape in ([], "x"):                           # a statement that is not an object binds nothing
+        log.write_bytes(failure + json.dumps({"audit_recovery": {"statement": json.dumps(shape), "signature": "s"}})
+                        .encode() + b"\n")
+        assert reader(str(log), "unused") == 1
+        assert "record 2: audit recovery does not bind" in capsys.readouterr().err
+    for marker in ("short", 7):                       # a named marker must be a sha256, or null
+        bad = json.dumps({"action": "resolve-audit-failure", "findings_log_sha256": hashlib.sha256(failure).hexdigest(),
+                          "pending_marker_sha256": marker})
+        log.write_bytes(failure + json.dumps({"audit_recovery": {"statement": bad, "signature": "sig"}}).encode()
+                        + b"\n")
+        assert reader(str(log), "unused") == 1
+        assert "record 2: audit recovery does not bind" in capsys.readouterr().err
+    legacy = json.dumps({"action": "resolve-audit-failure", "findings_log_sha256": hashlib.sha256(failure).hexdigest()})
+    log.write_bytes(failure + json.dumps({"audit_recovery": {"statement": legacy, "signature": "sig"}}).encode() + b"\n")
+    assert reader(str(log), "unused") == 1            # a statement that does not name the marker binds nothing
+    assert "record 2: audit recovery does not bind" in capsys.readouterr().err

@@ -368,10 +368,14 @@ Recovery is founder-only:
 
 1. Copy findings.jsonl off the host and read it offline with
    scripts/read-review-findings.py.
-2. Compute the log's sha256 exactly as it is on the host.
+2. Compute the log's sha256 exactly as it is on the host, and
+   the sha256 of the pending marker (findings.jsonl.pending)
+   if there is one. Each marker holds a fresh random value.
 3. Sign the statement with the founder SSH key, namespace
    acthelm-review-audit-recovery-v1:
-   `{"action": "resolve-audit-failure", "findings_log_sha256": "<sha256>"}`
+   `{"action": "resolve-audit-failure", "findings_log_sha256": "<sha256>", "pending_marker_sha256": "<sha256>"}`
+   with `"pending_marker_sha256": null` when there is no
+   marker.
    Sign the file's exact bytes:
    `ssh-keygen -Y sign -f <founder key> -n acthelm-review-audit-recovery-v1 audit-recovery.json`
 4. Install the statement and its signature as
@@ -379,7 +383,11 @@ Recovery is founder-only:
    The container reads them under /run/review-signer.
 
 On its next readiness check, the signer verifies the signature
-and confirms that the statement names the current log exactly.
+and confirms that the statement names the current log and the
+current marker (or its absence) exactly. A statement therefore
+resolves only the failure the founder examined: one signed
+earlier, even over identical log bytes, never clears a later
+crash, whose marker holds a new random value.
 It then appends {"audit_recovery": {statement, signature}} to
 the log and removes the pending marker.
 

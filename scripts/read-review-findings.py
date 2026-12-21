@@ -246,10 +246,15 @@ def main(log: str, key: str, *, trusted_boundary=None) -> int:
                 recovery = entry.get("audit_recovery")
                 try:
                     statement = json.loads(recovery["statement"])
-                    bound = statement == {
-                        "action": "resolve-audit-failure",
-                        "findings_log_sha256": hashlib.sha256(data[:offset - len(line)]).hexdigest(),
-                    } and set(entry) == {"audit_recovery"} and set(recovery) == {"statement", "signature"}
+                    marker = statement.get("pending_marker_sha256", "") if isinstance(statement, dict) else ""
+                    bound = (isinstance(statement, dict)
+                             and set(statement) == {"action", "findings_log_sha256", "pending_marker_sha256"}
+                             and statement["action"] == "resolve-audit-failure"
+                             and statement["findings_log_sha256"]
+                             == hashlib.sha256(data[:offset - len(line)]).hexdigest()
+                             and (marker is None or (isinstance(marker, str) and len(marker) == 64
+                                                     and all(c in "0123456789abcdef" for c in marker)))
+                             and set(entry) == {"audit_recovery"} and set(recovery) == {"statement", "signature"})
                 except (TypeError, KeyError, ValueError):
                     bound = False
                 if not bound:
