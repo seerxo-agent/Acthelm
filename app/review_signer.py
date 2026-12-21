@@ -1067,6 +1067,10 @@ def reasoner_ask(url: str):
         deadline = AnswerDeadline(ANSWER_DEADLINE_S)
         try:
             return read_answer(req, deadline)
+        except MalformedAnswer as error:          # keep what arrived: it is sealed with the incomplete answer
+            if deadline.expired.is_set():
+                raise MalformedAnswer(error.raw, "response_deadline_exceeded") from None
+            raise
         except Exception:
             if deadline.expired.is_set():
                 raise MalformedAnswer(b"", "response_deadline_exceeded") from None

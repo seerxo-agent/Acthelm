@@ -3206,6 +3206,8 @@ def test_answer_deadline(monkeypatch, stall):
                 {"provider": "codex", "prompt": "p", "schema": {}, "timeout_s": 1, "max_turns": 1})
         assert error.value.reason == "response_deadline_exceeded" and error.value.reason in rs.INCOMPLETE_ANSWERS
         assert real_time.monotonic() - started < 1.6
+        if stall != "headers":                      # what arrived before the deadline is kept for sealing
+            assert error.value.raw.startswith(b'{"health"')
     finally:
         stop.set()
         server.shutdown()

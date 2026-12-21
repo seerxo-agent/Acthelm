@@ -211,13 +211,17 @@ The application reads at most MAX_ANSWER + 1 body bytes,
 in chunks of at most 65,536 bytes. This does not bound all
 HTTP library buffering or total process memory.
 
-The HTTP timeout is a socket-operation timeout, not a strict
-end-to-end deadline. Bytes not delivered by the HTTP library
-cannot be recovered. A transport failure before a response
-is obtained remains unsigned without a retained answer.
+The whole exchange has one deadline (the review timeout plus
+60 seconds), enforced by a watchdog that shuts the connection
+down when it passes. An answer cut off there is sealed with
+the bytes received so far. Bytes not delivered by the HTTP
+library cannot be recovered. A transport failure before a
+response is obtained remains unsigned without a retained
+answer. Name resolution of the internal reasoner host is
+bounded only by the resolver's own timeouts.
 
 These limits do not claim complete retention of arbitrary
-network failures or an absolute wall-clock execution bound.
+network failures.
 
 A finding must name a path diff_paths resolves. A file whose
 name Git had to quote in the diff header (unusual characters)

@@ -155,7 +155,7 @@ with tempfile.TemporaryDirectory(dir=nonce.parent) as scratch:
         audit_sig=str(d / 'audit-recipient.pem.sig'),
         founder_key=(d / 'founder.pub').read_text().strip(),
         nonce_store=str(store),
-    )
+    )                                    # no audit_recovery: the probe never resolves the live signer's marker
 
     why = signer.key_ready()
     if why:
