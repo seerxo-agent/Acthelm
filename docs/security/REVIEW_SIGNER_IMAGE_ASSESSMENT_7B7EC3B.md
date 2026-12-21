@@ -13,6 +13,9 @@ sha256:40f5ffb6e3cb9d31b8ebdc784290b320deda952f8cd57ab9655a284aeb4bcca3
 
 Evidence: evidence/signer-7b7ec3b/ (EVIDENCE.sha256 binds every file there).
 
+The release code is 2929ef1, which differs from this build source only in files that are not signer image build
+inputs (`scripts/read-review-findings.py`, two test files and documentation). The image is therefore unchanged.
+
 It was built with `docker buildx build --no-cache --target review-signer` from a clean `git archive` of the build
 source, natively on Linux x86_64, with the classic image store, so the image ID is the config digest. The base image
 is pinned by digest and every installed apt package by version (Dockerfile). REVIEW_SIGNER_IMAGE_ASSESSMENT_FEADBC6.md
@@ -97,6 +100,41 @@ The only build input that differs from the earlier images is app/review_signer.p
 No vulnerability is claimed to be remediated, and no earlier founder acceptance is inherited by this image.
 CVE-2026-154739 and CVE-2026-154740 have never been accepted. The absence of a scanner-reported fix does not
 establish that no upstream remediation exists.
+
+## Exposure of the two new SQLite findings
+
+| CVE | Package | Severity | Scanner description (summary) |
+|---|---|---|---|
+| CVE-2026-154739 | libsqlite3-0 3.46.1-7+deb13u2 | HIGH | Heap buffer overflow in FTS5 NEAR queries (`fts5ExprNearIsMatch`); needs an attacker able to execute SQL on FTS5 tables with pgsz=65536 |
+| CVE-2026-154740 | libsqlite3-0 3.46.1-7+deb13u2 | HIGH | Heap buffer overflow in `fts5MergePrefixLists`; needs a malicious database file or SQL that builds a malformed FTS5 index, then a prefix MATCH query |
+
+Both need a process that loads SQLite and either runs attacker-influenced SQL or opens an attacker-supplied database.
+The signer was measured on this exact image, natively on Linux x86_64, isolated (no network, read-only, all
+capabilities dropped, uid 10002). The probe imported the signer and then ran the full native signer integration (a
+complete review cycle: nonce store, reviewer exchange, strict answer validation, recording, CMS sealing, signing)
+inside the same Python process. Evidence: evidence/exposure-7b7ec3b/ (EXPOSURE.sha256 binds the image ID, the probe,
+the integration harness and the log).
+
+```text
+IMAGE_SQLITE_FILES ['/usr/lib/x86_64-linux-gnu/libsqlite3.so.0', '/usr/lib/x86_64-linux-gnu/libsqlite3.so.0.8.6', '/usr/local/lib/python3.12/lib-dynload/_sqlite3.cpython-312-x86_64-linux-gnu.so']
+LINKS_LIBSQLITE3 /usr/bin/openssl False
+LINKS_LIBSQLITE3 /usr/bin/ssh-keygen False
+LINKS_LIBSQLITE3 /usr/local/bin/python False
+AFTER_IMPORT sqlite_modules [] maps False
+SIGNER INTEGRATION REHEARSAL: PASS
+AFTER_FULL_REVIEW_REHEARSAL exit 0 sqlite_modules [] maps False
+```
+
+- The library is present on disk (it is a dependency of the base image's Python `_sqlite3` extension).
+- No executable the signer starts links it: `openssl` (x509 and cms) and `ssh-keygen` do not. `git` is not in the
+  image.
+- The signer process never imports `sqlite3` and never maps `libsqlite3`, after import and after a full review cycle.
+- The signer has no code path that opens a database or executes SQL.
+
+So on the signer's runtime path these two findings are not reachable. This is a measurement of the code paths
+exercised here, not a proof for every possible future code change. Removing the library from the image is not done
+in V1 (DEC-005 freeze; it would change the pinned base image). This assessment does not accept the risk: that is the
+founder's decision when signing provenance.
 
 ## Native runtime evidence
 

@@ -1,5 +1,5 @@
-REHEARSAL DIRECTORY: /var/lib/acthelm-cutover-rehearsal-CuHyyQ
-pack	b8b9350e6a3923436f9931ff6ecacf90e20432f4
+REHEARSAL DIRECTORY: /var/lib/acthelm-cutover-rehearsal-JBI3XD
+pack	a85553735c043798bc430177cfaeaa3c904b0066
 V1 BASELINE BUNDLES: PASS
 REAL SYSTEMD FENCE: PASS
 INTERRUPTED MIXED STATE: PASS
@@ -19,7 +19,7 @@ WARNING: The requested image's platform (linux/amd64) does not match the detecte
   },
   "image_id": "sha256:40f5ffb6e3cb9d31b8ebdc784290b320deda952f8cd57ab9655a284aeb4bcca3",
   "source_parity": true,
-  "source_sha": "7b7ec3bec8acaa91c0bfab39c572e8efb5c4287f"
+  "source_sha": "2929ef1f76afed71e1f7a8504e28b923bd9bb748"
 }
 review-signer POST /review 400
 LEGACY PACKET REFUSAL: PASS

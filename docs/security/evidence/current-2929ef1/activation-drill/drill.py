@@ -291,7 +291,7 @@ for who in ("audit", "operator"):
             "--previous-container", transition["previous_container"], capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr
     printed = [json.loads(chunk) for chunk in r.stdout.replace("}\n{", "}\x00{").split("\x00")]
-    assert [p.get("audit_format") for p in printed[:2]] == ["V1_LEGACY_REDACTED"] * 2
+    assert [p.get("audit_format") for p in printed[:2]] == ["V1_LEGACY_UNSEALED"] * 2
     assert printed[3]["answer"]["findings"][0]["claim"] == "drill claim"
 print("V1 BOUNDARY CAPTURED; READER: V1 REDACTED PREFIX + V2 SEALED ANSWER, FOUNDER AND OPERATOR: PASS", flush=True)
 

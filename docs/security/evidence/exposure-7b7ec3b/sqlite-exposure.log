@@ -1,0 +1,25 @@
+IMAGE_SQLITE_FILES ['/usr/lib/x86_64-linux-gnu/libsqlite3.so.0', '/usr/lib/x86_64-linux-gnu/libsqlite3.so.0.8.6', '/usr/local/lib/python3.12/lib-dynload/_sqlite3.cpython-312-x86_64-linux-gnu.so']
+LINKS_LIBSQLITE3 /usr/bin/openssl False
+LINKS_LIBSQLITE3 /usr/bin/ssh-keygen False
+LINKS_LIBSQLITE3 /usr/local/bin/python False
+AFTER_IMPORT sqlite_modules [] maps False
+review-signer POST /review 400
+LEGACY PACKET REFUSAL: PASS
+review-signer POST /review 503
+NONCE TRANSITION REFUSAL: PASS
+Waiting through nonce fence: 600s
+review-signer POST /review 200
+NONCE TRANSITION RECOVERY: PASS
+SIGNED V2 APPROVAL: PASS
+review-signer POST /review 409
+NONCE REPLAY REFUSAL: PASS
+review-signer POST /review 200
+SIGNED REJECTION ENFORCEMENT: PASS
+review-signer POST /review 502
+INVALID OUTPUT REFUSAL: PASS
+FOUNDER AND OPERATOR EXACT RECOVERY: PASS
+TAMPER AND UNAUTHORIZED RECIPIENT REFUSAL: PASS
+UNKNOWN-FORMAT SECRET ABSENT FROM LOG: PASS
+LOG CONFIDENTIALITY: PASS
+SIGNER INTEGRATION REHEARSAL: PASS
+AFTER_FULL_REVIEW_REHEARSAL exit 0 sqlite_modules [] maps False
