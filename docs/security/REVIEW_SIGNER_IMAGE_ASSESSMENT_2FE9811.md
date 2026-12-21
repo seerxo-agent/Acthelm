@@ -15,7 +15,9 @@ Evidence: evidence/signer-2fe9811/ (EVIDENCE.sha256 binds every file there).
 
 It was built with `docker buildx build --no-cache --target review-signer` from a clean `git archive` of the build
 source, natively on Linux x86_64, with the classic image store, so the image ID is the config digest. The base image
-is pinned by digest and every installed apt package by version (Dockerfile). REVIEW_SIGNER_IMAGE_ASSESSMENT_FEADBC6.md
+is pinned by digest, and the apt packages the Dockerfile names are pinned by version. Any package apt adds as a new
+dependency of those is resolved from the Debian repository at build time and is not pinned, so a rebuild could
+differ. The release is therefore bound to this exact image ID (signed provenance), not to a rebuild. REVIEW_SIGNER_IMAGE_ASSESSMENT_FEADBC6.md
 and REVIEW_SIGNER_IMAGE_ASSESSMENT.md concern earlier images; they are historical.
 
 ## Vulnerability inventory
@@ -93,7 +95,7 @@ CVE-2026-154739 libsqlite3-0 3.46.1-7+deb13u2 HIGH, no fixed version reported
 CVE-2026-154740 libsqlite3-0 3.46.1-7+deb13u2 HIGH, no fixed version reported
 scanner-version.txt is recorded after the database refresh and before the scan, which runs with --skip-db-update;
 the version is re-checked after the scan.
-Base image (digest-pinned) and apt package versions (pinned in the Dockerfile) are unchanged.
+Base image (digest-pinned) and the apt package versions the Dockerfile pins are unchanged.
 ```
 
 The only build input that differs from the earlier images is app/review_signer.py, which is standard-library Python.
@@ -138,7 +140,11 @@ ANY_OTHER_PROCESS_MAPPED_LIBSQLITE3 False
 - The library is present on disk (it is a dependency of the base image's Python `_sqlite3` extension).
 - No executable the signer starts links it: `openssl` (x509 and cms) and `ssh-keygen` do not. `git` is not in the
   image.
-- No process in the container, the signer subprocess included, mapped `libsqlite3` at any point of the run.
+- The signer process, which runs for the whole rehearsal, never mapped `libsqlite3`. A library stays mapped until
+  its process exits, so a load at any time would have been seen at the next 10 ms sample.
+- Sampling can miss a process that starts and exits within one interval. The programs the signer starts are covered
+  by the static check above instead: `openssl` and `ssh-keygen` do not link `libsqlite3`. No other process in the
+  container was seen mapping it.
 - The signer has no code path that opens a database or executes SQL.
 
 So on the signer's runtime path none of these SQLite findings is reachable. This is a measurement of the code paths

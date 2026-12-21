@@ -338,6 +338,16 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   candidate is selected. The original release base receives a rejection
   count, and the interrupted candidate is not reviewed again.
 
+  The release base here is `chain_parent(ledger)`, the commit the
+  candidate must descend from, as for every rejection count and for the
+  check that routes later candidates on that base to the founder. It
+  equals the running release (`last_sha`) except right after a `rebase`.
+  There it is the new repository's base commit, whose tree is exactly the
+  running release's tree, while the review diff is still computed from
+  `last_sha`. Both name the same release state, so a rejection counts
+  against the base the next candidates continue from. After a rebase no
+  release is gateway-signed anyway (`chain_base` set): the founder decides.
+
   Only failures known to occur before the reviewer was asked may clear
   the in-flight entry and enter the existing bounded retry path.
   Final decisions and removal of the in-flight entry are persisted

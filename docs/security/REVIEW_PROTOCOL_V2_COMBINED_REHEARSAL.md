@@ -17,8 +17,9 @@ earlier signer images, and none of them is evidence for this release.
 | Tested tree | `b4fa770a2dd4ddef4bc6b855fbf113fde345d4ad` |
 | Native signer image (linux/amd64) | `sha256:8777fd2c113ea89640b21aa472b5f619598e6b62761897977b572ac86c1d66b9` |
 
-This release candidate is one evidence-only commit on top of the tested commit. That commit changes only files under
-`docs/`. The candidate can be checked by running `git diff --name-only 2fe9811a2f8de6ecb6094f1084325fa604bca033 <candidate>`, which lists only `docs/`
+This release candidate is two evidence-only commits on top of the tested commit. They change only files under
+`docs/`. The second corrects two overstatements in the image assessment (which apt packages are pinned; what the
+SQLite sampling shows) and documents the release base used for rejection counts in `RELEASE_GATEWAY.md`. The candidate can be checked by running `git diff --name-only 2fe9811a2f8de6ecb6094f1084325fa604bca033 <candidate>`, which lists only `docs/`
 paths. Every check below therefore applies to the release code exactly as it is.
 
 Since the earlier candidate f773309, the tested commit changes the signer as follows:
