@@ -1011,9 +1011,9 @@ def test_a_failed_write_le_2e4f38f77b(k, tmp_path, monkeypatch, verdict):
     monkeypatch.setattr(rs.os, "write", real_write)
     assert status == 502 and "attestation" not in answer and log.read_bytes() == before
     assert "signature" not in answer
-    # A lost rejection fails closed, durably; a lost approval loses nothing and the next review proceeds.
+    # Any verdict received but not recorded fails closed, durably: the next review is refused until recovery.
     after = signer(k, Reasoner(), findings_log=str(log)).handle(request(k, packet(nonce="ef" * 16)))[0]
-    assert after == (200 if verdict == "APPROVE" else 503)
+    assert after == 503
     assert all(json.loads(line) for line in log.read_text().splitlines())   # every line is a whole record
 
 
@@ -1048,8 +1048,8 @@ def test_a_failed_audit_fs_4cb4b0239e(k, tmp_path, monkeypatch, verdict):
 
 
 def test_concurrent_record_b324374b59(k, tmp_path, monkeypatch):
-    """A record write fails half-way and truncates back; the next review (one runs at a time, see
-    test_concurrent_review_refused) is recorded whole, not cut by the failure."""
+    """A record write fails half-way and truncates back; the verdict went unrecorded, so the next review is refused
+    (the pending marker stays) and the log is never left holding a cut record."""
     log = tmp_path / "findings.jsonl"
     log.write_text(""); log.chmod(0o600)
     inode, real_write = log.stat().st_ino, os.write
@@ -1068,9 +1068,8 @@ def test_concurrent_record_b324374b59(k, tmp_path, monkeypatch):
     s = signer(k, Reasoner(), findings_log=str(log))
     assert s.handle(request(k, packet(nonce="ab" * 16)))[0] == 502
     assert log.read_text() == ""
-    assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 200
-    lines = log.read_text().splitlines()
-    assert len(lines) == 1 and json.loads(lines[0])["nonce"] == "cd" * 16   # whole, and not cut by the failure
+    assert s.handle(request(k, packet(nonce="cd" * 16)))[0] == 503       # blocked until a founder audit recovery
+    assert log.read_text() == "" and (tmp_path / "findings.jsonl.pending").exists()
 
 
 def test_v2_signer_refuses_0c50ebb90b(k):
@@ -1277,13 +1276,16 @@ def test_failed_openssl_ou_f71fd3bf86(k, tmp_path, monkeypatch, fake):
 
 @pytest.mark.parametrize("wrong", [{"model": "other"}, {"effort": "low"}, {"provider": "claude"}, {"health": "BROKEN"}])
 def test_answer_of_a_wrong_f5565badaf(k, tmp_path, wrong):
-    """An answer from another model, effort or provider is never signed, but its reasons are not lost either."""
+    """An answer from another model, effort or provider is never signed, but nothing of it is lost: the whole
+    envelope is sealed, its reasons and the field that failed validation included."""
     reasoner, log = Reasoner(verdict="REJECT"), tmp_path / "findings.jsonl"
     s = signer(k, lambda body: reasoner(body) | wrong, findings_log=str(log))
     status, answer = s.handle(request(k))
     entry = json.loads(log.read_text())
     assert status == 502 and "signature" not in answer and entry["verdict"] == "INVALID"
-    assert recovered(k, entry)["findings"] == [finding()]
+    envelope = recovered(k, entry)["invalid_response_envelope"]
+    assert envelope["output"]["findings"] == [finding()]
+    assert all(envelope[key] == value for key, value in wrong.items())
 
 
 def test_unrecorded_invalid_is_reported(k, tmp_path, monkeypatch):

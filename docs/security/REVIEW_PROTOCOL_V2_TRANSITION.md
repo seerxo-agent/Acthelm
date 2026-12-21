@@ -193,6 +193,11 @@ rejection keeps every reason. A reasoner response over
 signed, and its first MAX_ANSWER bytes are sealed into the
 log like any invalid answer's, marked INVALID.
 
+A response whose envelope fails validation (another provider,
+model or effort, or a health other than AVAILABLE) is sealed
+whole, as invalid_response_envelope, with its output and every
+other field it carried; so is one whose output is null.
+
 Malformed JSON, invalid UTF-8, non-finite numbers, duplicate
 JSON keys and nesting deeper than 64 levels are refused.
 Non-200 responses and invalid HTTP framing are also refused.
@@ -280,9 +285,9 @@ lost:
 
 - the request never reached the reviewer (the connection was refused,
   or the reasoner's name did not resolve);
-- an approval was received (it carries no claim);
-- a rejection or invalid answer was received whole and durably
-  recorded, either sealed or as its answer_not_sealed record.
+- an answer was received whole and durably recorded: an approval
+  in plaintext metadata, a rejection or invalid answer sealed or as
+  its answer_not_sealed record.
 
 An answer that may be incomplete has its received bytes recorded,
 and the marker stays, because the rest of the answer may be lost.
@@ -301,8 +306,11 @@ That covers:
   peer cannot extend it. Name resolution of the internal reasoner
   host is bounded only by the resolver's own timeouts.
 
-An approval that cannot be recorded is not signed. Its marker is
-removed anyway, because an approval carries no claim.
+Any verdict that cannot be recorded, an approval included, is not
+signed, and its marker stays: reviews are refused until a founder
+audit recovery. There is no exception for approvals, so every
+verdict the reviewer gave is either in the log or blocks the
+signer.
 
 The audit transaction completes before anything is signed.
 

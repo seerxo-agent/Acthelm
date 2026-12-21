@@ -745,11 +745,9 @@ class Signer:
               and result.get("provider") == self.provider         # the answer comes from the reviewer's own CLI
               # run with the model and effort this file fixes (the reasoner echoes the flags it gave the CLI)
               and result.get("model") == rg.REVIEW_MODEL and result.get("effort") == rg.REVIEW_EFFORT)
-        answer = (
-            result.get("output")
-            if isinstance(result, dict) and result.get("output") is not None
-            else {"invalid_response_envelope": result}
-        )   # kept, sealed, even when not accepted; a null output keeps its whole envelope
+        # Kept, sealed, even when not accepted. An envelope that fails validation is kept whole (its provider, health,
+        # model, effort and any diagnostic text), not only its output.
+        answer = result.get("output") if ok else {"invalid_response_envelope": result}
         output = answer if ok else None
         if not rg.valid_review_output(output, packet):
             kept = self.record(packet, {"issued_at": self.clock().isoformat(), "reviewer": self.reviewer_id,
@@ -758,9 +756,7 @@ class Signer:
                                   + ("" if kept else "; the invalid answer could not be recorded")}
         att = rg.attestation(self.reviewer_id, packet, output, self.clock().isoformat())
         with self.log_lock:
-            if not self.record(packet, att, output, result.get("model")):
-                if att["verdict"] == "APPROVE":          # an approval carries no claim: nothing is lost
-                    self.safe_to_clear = True
+            if not self.record(packet, att, output, result.get("model")):   # marker stays: a verdict went unrecorded
                 return 502, {"error": "the review record could not be written; nothing signed"}
             self._end_review(token, True)            # the audit transaction completes before anything is signed
             if self.findings_blocked:
