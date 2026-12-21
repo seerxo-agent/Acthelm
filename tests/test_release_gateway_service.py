@@ -1,12 +1,12 @@
 """Release gateway service (G3), end to end on real git repositories with throwaway keys: a low-risk commit on
 main becomes a signed manifest the host verifier accepts; anything else stops with a recorded reason, and no
 check or model call is repeated for the same content."""
+import importlib
 import json
 import hashlib
 import os
 import shutil
 import subprocess
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -30,23 +30,24 @@ def bound(sha: str) -> dict:
     return {c: "sha256:" + hashlib.sha256(f"{sha}:{c}".encode()).hexdigest() for c in rg.BOUND}
 
 
-# The founder's offline desk build, in miniature: it sees only desk/ (and an empty app/static) and writes the bundle.
-DESK_BUILD = """import pathlib, sys
-root = pathlib.Path(sys.argv[1])
-assert not any((root / "app/static").iterdir()) and sorted(p.name for p in root.iterdir()) == ["app", "desk"]
-src = (root / "desk/src.txt").read_text()
-if src.startswith("broken"):
-    sys.exit(1)
-if src.startswith("link"):
-    (root / "app/static/desk.html").symlink_to("/etc/hostname")
-    sys.exit(0)
-(root / "app/static/desk.html").write_text("bundle:" + src)
-"""
-
-
 def keypair(d: Path, name: str):
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / name)], check=True)
     return d / name, (d / f"{name}.pub").read_text().strip()
+
+
+def seed_required_paths(root: Path) -> None:
+    """A placeholder for every required release path the fixture does not create itself: release_archive and
+    payload_listing refuse a commit without one (as the deploy driver does), and every real release has them all."""
+    for rel in rg.REQUIRED_DEPLOY_PATHS:
+        target = root / rel
+        if target.exists():
+            continue
+        if "." in target.name or target.name == "Dockerfile":
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("\n")
+        else:
+            target.mkdir(parents=True)
+            (target / ".keep").write_text("")
 
 
 class World:
@@ -61,11 +62,7 @@ class World:
         (self.work / "app").mkdir()
         (self.work / "docs/HANDOFF.md").write_text("old\n")
         (self.work / "app/main.py").write_text("x = 1\n")
-        (self.work / "app/static").mkdir()
-        (self.work / "desk").mkdir()
-        (self.work / "desk/src.txt").write_text("v1\n")
-        (self.work / "app/static/desk.html").write_text("bundle:v1\n")
-        (tmp / "desk_build.py").write_text(DESK_BUILD)
+        seed_required_paths(self.work)
         self.builds = tmp / "builds"
         self.builds.mkdir()
         self.base = self.commit("base")
@@ -94,8 +91,7 @@ class World:
             "ledger": str(tmp / "ledger.json"), "state": str(tmp / "state.json"), "outbox": str(tmp / "outbox"),
             "founder_queue": str(tmp / "queue"), "review_signer_socket": str(tmp / "signer.sock"),
             "builds": str(self.builds),
-            "checks_command": ["true"], "identity_report": str(tmp / "identity.json"),
-            "desk_build_command": [sys.executable, str(tmp / "desk_build.py")]})
+            "checks_command": ["true"], "identity_report": str(tmp / "identity.json")})
         self.check_calls, self.review_calls = [], []
         self.checks_pass, self.verdict, self.review_key, self.review_error = True, "APPROVE", "reviewer", None
 
@@ -159,12 +155,10 @@ class World:
         policy = rg.load_policy(self.cfg.policy.read_bytes(), self.cfg.policy_sig.read_text(), self.keys["founder"][1])
         digest = self.inputs_of(m["sha"])
         record, _ = svc.read_build_record(self.builds, digest)
-        generated = rg.generated_facts(self.work, ledger["last_sha"], m["sha"])
-        facts = {"repository": "seerxo/os", "branch": "main", "sha": m["sha"], "generated": generated,
+        facts = {"repository": "seerxo/os", "branch": "main", "sha": m["sha"],
                  "payload_digest": rg.payload_digest(rg.payload_listing(self.work, m["sha"])),
                  "changed_paths": rg.git_changed_paths(self.work, ledger["last_sha"], m["sha"]),
-                 "ancestor_of_parent": True,
-                 "diff": rg.review_diff(self.work, ledger["last_sha"], m["sha"], ledger, generated),
+                 "ancestor_of_parent": True, "diff": rg.git_release_diff(self.work, ledger["last_sha"], m["sha"]),
                  "inputs_digest": digest, "build_record": record, "driver_bound": True, "driver_sha256": DRIVER,
                  "images_present": True, "anchored_images": True}
         return rg.verify_release(raw, sig, policy=policy, founder_key=self.keys["founder"][1], host_facts=facts,
@@ -270,10 +264,10 @@ def test_the_payload_listing_is_the_one_the_deploy_script_ships(w):
     line = next(l for l in deploy.splitlines() if l.startswith("PATHS="))
     assert tuple(line.split("=", 1)[1].strip('"').split()) == rg.DEPLOY_PATHS
     sha = w.commit("app", **{"app/main.py": "x = 3\n", "scripts/s.sh": "echo\n"})
-    shell = subprocess.run(["bash", "-c", "git ls-tree -r \"$1\" --format='%(objectname) %(path)' -- app scripts "
-                            "| while read -r obj p; do printf '%s  %s\\n' \"$(git cat-file -p \"$obj\" | shasum -a 256 "
-                            "| cut -c1-64)\" \"$p\"; done", "_", sha], cwd=w.work, capture_output=True, text=True,
-                           check=True).stdout
+    # The driver's own manifest loop, verbatim, over its own PATHS.
+    loop = deploy[deploy.index("git -c core.quotePath=false ls-tree -r -z"):deploy.index('> "$TMP/main.sha256"')]
+    shell = subprocess.run(["bash", "-c", f'set -euo pipefail; SHA="$1"; PATHS="{" ".join(rg.DEPLOY_PATHS)}"\n{loop}',
+                            "_", sha], cwd=w.work, capture_output=True, text=True, check=True).stdout
     assert rg.payload_digest(shell) == rg.payload_digest(rg.payload_listing(w.work, sha))
 
 
@@ -345,7 +339,7 @@ def test_ticks_are_serialised_by_a_lock(w):
     ("missing", "not verified by the host"),
     ("other", "not exactly the recorded release"),
 ])
-def test_the_gateway_prepares_nothing_unless_the_host_verified_production_identity(w, report, why):
+def test_no_prepare_unless_verified_prod(w, report, why):
     w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
     w.push()
     if report == "missing":
@@ -373,28 +367,88 @@ def test_a_docs_only_tip_on_top_of_unreleased_backend_changes_is_judged_on_the_w
 
 
 @pytest.mark.parametrize("where", ["sign", "outbox", "founder_queue"])
-def test_a_failure_after_the_review_is_bounded_and_never_reruns_the_model_unboundedly(w, monkeypatch, where):
-    # Anything that fails after checks and review (signing, the outbox or founder-queue write) must count as an
-    # attempt that was recorded BEFORE the model was asked, so it is bounded by MAX_ATTEMPTS.
-    files = {"docs/HANDOFF.md": "new\n"} if where != "founder_queue" else {"app/main.py": "x = 2\n"}
+def test_a_failure_after_review_never_repeats_the_model(
+    w, monkeypatch, where
+):
+    files = (
+        {"docs/HANDOFF.md": "new\\n"}
+        if where != "founder_queue"
+        else {"app/main.py": "x = 2\\n"}
+    )
     w.commit("change", **files)
     w.push()
+
     if where == "sign":
         real = rg.sign
-        monkeypatch.setattr(svc.rg, "sign", lambda data, key, ns: (_ for _ in ()).throw(OSError("hsm gone"))
-                            if ns == rg.NS_RELEASE else real(data, key, ns))
+
+        def fail_sign(data, key, ns):
+            if ns == rg.NS_RELEASE:
+                raise OSError("hsm gone")
+            return real(data, key, ns)
+
+        monkeypatch.setattr(svc.rg, "sign", fail_sign)
     else:
-        getattr(w.cfg, where).parent.mkdir(parents=True, exist_ok=True)
-        getattr(w.cfg, where).write_text("not a directory")
-    outcomes = []
-    for _ in range(svc.MAX_ATTEMPTS + 2):
-        try:
-            outcomes.append(w.tick()["outcome"])
-        except Exception as error:                # an escaping error is acceptable only if it was counted first
-            outcomes.append(type(error).__name__)
-    assert len(w.review_calls) <= svc.MAX_ATTEMPTS, outcomes
-    assert outcomes[-1] == "GIVEN_UP", outcomes
-    assert json.loads(w.cfg.state.read_text())["attempts"]
+        path = getattr(w.cfg, where)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("not a directory")
+
+    with pytest.raises(OSError):
+        w.tick()
+
+    assert len(w.review_calls) == 1
+
+    if where == "founder_queue":
+        assert w.tick()["outcome"] == "WAITING"
+        assert w.tick()["outcome"] == "WAITING"
+        expected = "PUBLICATION_PENDING"
+    else:
+        assert w.tick()["outcome"] == "REVIEW_UNKNOWN"
+        assert w.tick()["outcome"] == "ALREADY_DECIDED"
+        expected = "REVIEW_UNKNOWN"
+
+    state = json.loads(w.cfg.state.read_text())
+    assert expected in state["done"].values()
+    assert "in_flight" not in state
+    assert len(w.review_calls) == 1
+
+
+def test_interrupted_review_is_recovered_without_another_call(w):
+    w.commit("change", **{"docs/HANDOFF.md": "new\\n"})
+    w.push()
+
+    class SimulatedCrash(BaseException):
+        pass
+
+    original_review = w.review
+
+    def interrupted(packet):
+        original_review(packet)
+        raise SimulatedCrash()
+
+    with pytest.raises(SimulatedCrash):
+        svc.tick(
+            w.cfg, now=NOW,
+            checks=w.checks, review=interrupted,
+        )
+
+    state = json.loads(w.cfg.state.read_text())
+    pending = state["in_flight"]
+
+    assert len(w.review_calls) == 1
+    assert pending["sha"] not in state.get("done", {})
+
+    result = w.tick()
+    assert result["outcome"] == "REVIEW_UNKNOWN"
+    assert result["sha"] == pending["sha"]
+
+    state = json.loads(w.cfg.state.read_text())
+    assert "in_flight" not in state
+    assert state["done"][pending["sha"]] == "REVIEW_UNKNOWN"
+    assert state["rejected_on"][pending["parent"]] == 1
+
+    assert w.tick()["outcome"] == "ALREADY_DECIDED"
+    assert len(w.review_calls) == 1
+
 
 
 def test_the_gateway_refuses_a_commit_whose_archive_differs_from_the_reviewed_bytes(w):
@@ -449,7 +503,7 @@ def test_signer_statuses_are_classified(monkeypatch, w, status, kind):
         def close(self):
             pass
     monkeypatch.setattr(svc, "_UnixConnection", Conn)
-    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16)
+    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16, payload_digest="cd" * 32)
     expected = svc.ReviewNotAsked if kind == "not asked" else RuntimeError
     with pytest.raises(expected) as raised:
         svc.default_review(w.cfg, packet)
@@ -457,7 +511,7 @@ def test_signer_statuses_are_classified(monkeypatch, w, status, kind):
 
 
 def test_a_missing_signer_socket_means_the_review_was_not_asked(w):
-    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16)
+    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16, payload_digest="cd" * 32)
     with pytest.raises(svc.ReviewNotAsked):
         svc.default_review(w.cfg, packet)                               # tmp/signer.sock does not exist
 
@@ -473,3 +527,834 @@ def test_gateway_state_is_fsynced_with_its_directory(w, monkeypatch):
     w.tick()
     import stat as st
     assert any(st.S_ISREG(m) for m in synced) and any(st.S_ISDIR(m) for m in synced)
+
+
+def test_an_oversized_review_request_is_decided_once_before_any_check_or_reviewer_call(w, monkeypatch):
+    w.commit("docs", **{"docs/HANDOFF.md": "new\n" * 2000})          # ~8 KB of diff
+    w.push()
+    asked, real = [], rg.reasoner_request_fits
+    monkeypatch.setattr(rg, "MAX_REASONER_BODY", 4096)        # the real measurement, against a lower limit
+    monkeypatch.setattr(rg, "reasoner_request_fits",
+                        lambda packet, provider, timeout_s: asked.append((provider, timeout_s)) or real(
+                            packet, provider, timeout_s))
+    out = w.tick()
+    assert out["outcome"] == "REFUSED" and "request limit" in out["detail"]
+    assert asked == [(rg.REVIEW_PROVIDER, rg.REVIEW_TIMEOUT_S)]
+    for _ in range(3):
+        assert w.tick()["outcome"] == "ALREADY_DECIDED"
+    assert w.review_calls == [] and w.check_calls == [] and not json.loads(w.cfg.state.read_text()).get("rejected_on")
+
+
+def test_the_gateway_preflight_measures_the_signers_own_provider_and_timeout():
+    from app import review_signer
+    assert (review_signer.REVIEW_PROVIDER, review_signer.REVIEW_TIMEOUT_S) == (rg.REVIEW_PROVIDER, rg.REVIEW_TIMEOUT_S)
+    assert svc.REVIEW_TIMEOUT_S == rg.REVIEW_TIMEOUT_S
+
+
+def _signer_answers(monkeypatch, status, body):
+    class Resp:
+        def __init__(self):
+            self.status = status
+
+        def read(self):
+            return json.dumps(body).encode() if not isinstance(body, bytes) else body
+
+    class Conn:
+        def __init__(self, *a, **k):
+            pass
+
+        def connect(self):
+            pass
+
+        def request(self, *a, **k):
+            pass
+
+        def getresponse(self):
+            return Resp()
+
+        def close(self):
+            pass
+    monkeypatch.setattr(svc, "_UnixConnection", Conn)
+
+
+NOT_READY = {"error": "the nonce store is new", "reason": rg.SIGNER_NOT_READY, "retry_after_s": 120}
+
+
+@pytest.mark.parametrize("status, body, ready", [
+    (503, NOT_READY, False),
+    (503, NOT_READY | {"retry_after_s": rg.SIGNER_NOT_READY_MAX_S + 1}, False),
+    (503, NOT_READY | {"retry_after_s": rg.SIGNER_NOT_READY_MAX_S + 2}, True),     # claims more than the window
+    (503, NOT_READY | {"retry_after_s": 0}, True),
+    (503, NOT_READY | {"retry_after_s": True}, True),
+    (503, NOT_READY | {"reason": "OTHER"}, True),
+    (503, {"error": "audit recipient missing"}, True),                              # a plain 503
+    (503, b"not json", True),
+    (400, NOT_READY, True),
+], ids=["window", "edge", "over", "zero", "bool", "reason", "plain", "not-json", "400"])
+def test_only_the_signers_exact_startup_refusal_is_not_ready(monkeypatch, w, status, body, ready):
+    _signer_answers(monkeypatch, status, body)
+    packet = rg.review_packet("seerxo/os", w.base, w.base, "", "ab" * 16, payload_digest="cd" * 32)
+    with pytest.raises(svc.ReviewNotAsked) as raised:
+        svc.default_review(w.cfg, packet)
+    assert (type(raised.value) is svc.ReviewNotAsked) == ready
+
+
+def test_the_signers_startup_window_does_not_use_up_the_attempts(w):
+    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    w.review_error = svc.SignerNotReady("not ready for 120s")
+    times = iter(NOW + timedelta(seconds=s) for s in range(0, 10_000, 30))
+    for _ in range(svc.MAX_ATTEMPTS + 3):                  # more ticks than the budget, all inside the window
+        out = w.tick(clock=lambda: next(times))
+        assert out["outcome"] == "WAITING" and "not ready" in out["reason"]
+    assert not any(json.loads(w.cfg.state.read_text()).get("attempts", {}).values())
+    w.review_error = None                                  # the signer is ready: reviewed as usual
+    assert w.tick()["outcome"] in ("SIGNED", "FOUNDER_REQUIRED")
+
+
+def test_the_startup_wait_is_bounded_and_then_counts(w):
+    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    w.review_error = svc.SignerNotReady("not ready")
+    assert w.tick(clock=lambda: NOW)["outcome"] == "WAITING"
+    late = NOW + timedelta(seconds=rg.SIGNER_NOT_READY_MAX_S + 1)
+    outcomes = [w.tick(clock=lambda: late)["outcome"] for _ in range(svc.MAX_ATTEMPTS + 1)]
+    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"]
+
+
+def test_a_plain_signer_refusal_still_counts(w):
+    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    w.review_error = svc.ReviewNotAsked("review signer declined before review: HTTP 503")
+    outcomes = [w.tick()["outcome"] for _ in range(svc.MAX_ATTEMPTS + 1)]
+    assert outcomes == ["RETRY_LATER"] * svc.MAX_ATTEMPTS + ["GIVEN_UP"]
+
+
+def test_the_gateway_and_signer_share_the_startup_window():
+    from app import review_signer
+    assert rg.SIGNER_NOT_READY_MAX_S == 2 * rg.CLOCK_SKEW_S
+    assert "SIGNER_NOT_READY_MAX_S" in open(review_signer.__file__).read()
+
+
+RESTART_KEYS = {"repository", "branch", "clone", "fetch_url", "policy", "policy_sig", "founder_key", "gateway_key",
+                "ledger", "state", "outbox", "founder_queue", "review_signer_socket", "builds", "identity_report"}
+
+
+def test_the_startup_wait_stays_bounded_across_gateway_restarts(w):
+    # A restarted gateway is a new process: all it keeps is the state file, which holds the commit's first refusal.
+    w.commit("docs", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+    w.review_error = svc.SignerNotReady("not ready")
+    assert w.tick(clock=lambda: NOW)["outcome"] == "WAITING"
+    first = json.loads(w.cfg.state.read_text())["signer_not_ready"]
+    for seconds in (300, rg.SIGNER_NOT_READY_MAX_S):          # each tick as a fresh process from the persisted state
+        fresh = importlib.reload(svc)                         # no module or object state survives the restart
+        w.review_error = fresh.SignerNotReady("not ready")    # the restarted gateway's own class
+        restarted = fresh.Config({k: str(v) if isinstance(v, Path) else v for k, v in vars(w.cfg).items()
+                                  if k in RESTART_KEYS} | {"checks_command": ["true"]})
+        at = NOW + timedelta(seconds=seconds)
+        out = fresh.tick(restarted, now=at, clock=lambda: at, checks=w.checks, review=w.review)
+        assert out["outcome"] == "WAITING"
+        assert json.loads(w.cfg.state.read_text())["signer_not_ready"] == first      # never moved forward
+    late = NOW + timedelta(seconds=rg.SIGNER_NOT_READY_MAX_S + 1)
+    assert svc.tick(w.cfg, now=late, clock=lambda: late, checks=w.checks, review=w.review)["outcome"] == "RETRY_LATER"
+
+
+@pytest.mark.parametrize("where", [
+    "pending_state",
+    "signature_publish",
+    "manifest_publish",
+    "final_state",
+])
+def test_publication_failure_never_repeats_review(
+    w, monkeypatch, where
+):
+    w.commit("change", **{"docs/HANDOFF.md": "new\\n"})
+    w.push()
+
+    real_write = svc._write_json
+    real_replace = svc.os.replace
+
+    def fail_write(path, obj):
+        if path == w.cfg.state:
+            outcome = obj.get("last", {}).get("outcome")
+            if (
+                where == "pending_state"
+                and outcome == "PUBLICATION_PENDING"
+            ) or (
+                where == "final_state"
+                and outcome == "SIGNED"
+            ):
+                raise OSError("injected state failure")
+        return real_write(path, obj)
+
+    def fail_replace(src, dst):
+        dst = Path(dst)
+        if dst.parent == w.cfg.outbox:
+            if (
+                where == "signature_publish"
+                and dst.suffix == ".sig"
+            ) or (
+                where == "manifest_publish"
+                and dst.suffix == ".json"
+            ):
+                raise OSError("injected publication failure")
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_write_json", fail_write)
+        m.setattr(svc.os, "replace", fail_replace)
+
+        with pytest.raises(OSError):
+            w.tick()
+
+    assert len(w.review_calls) == 1
+
+    visible = [
+        path for path in w.cfg.outbox.glob("*.json")
+        if not path.name.startswith(".")
+    ]
+
+    if where == "final_state":
+        assert len(visible) == 1
+        assert visible[0].with_suffix(".sig").is_file()
+    else:
+        assert not visible
+
+    if where == "pending_state":
+        assert w.tick()["outcome"] == "REVIEW_UNKNOWN"
+        assert w.tick()["outcome"] == "ALREADY_DECIDED"
+    else:
+        assert w.tick()["outcome"] == "WAITING"
+        assert w.tick()["outcome"] == "WAITING"
+
+    assert len(w.review_calls) == 1
+
+
+@pytest.mark.parametrize("pending", [
+    None,
+    [],
+    {},
+    {"sha": "invalid", "parent": "b" * 40, "nonce": "c" * 32},
+    {"sha": "a" * 40, "parent": None, "nonce": "c" * 32},
+    {"sha": "a" * 40, "parent": "b" * 40, "nonce": ""},
+    {
+        "sha": "a" * 40,
+        "parent": "b" * 40,
+        "nonce": "c" * 32,
+        "unexpected": True,
+    },
+])
+def test_malformed_in_flight_state_refuses_review(w, pending):
+    w.commit("change", **{"docs/HANDOFF.md": "new\\n"})
+    w.push()
+
+    w.cfg.state.write_text(
+        json.dumps({"in_flight": pending})
+    )
+
+    with pytest.raises(rg.Refused):
+        w.tick()
+
+    assert not w.review_calls
+    assert not w.check_calls
+
+
+def test_in_flight_state_conflicting_with_done_is_refused(w):
+    sha = "a" * 40
+
+    w.cfg.state.write_text(json.dumps({
+        "in_flight": {
+            "sha": sha,
+            "parent": "b" * 40,
+            "nonce": "c" * 32,
+        },
+        "done": {sha: "SIGNED"},
+    }))
+
+    with pytest.raises(rg.Refused):
+        w.tick()
+
+    assert not w.review_calls
+
+
+@pytest.mark.parametrize("stage", ["file", "directory"])
+def test_review_boundary_fsync_failure_never_calls_model(
+    w, monkeypatch, stage
+):
+    import stat
+
+    w.commit("change", **{"docs/HANDOFF.md": "new\\n"})
+    w.push()
+
+    real_write = svc._write_json
+    real_fsync = svc.os.fsync
+    injected = []
+
+    def fail_boundary(path, obj):
+        if path != w.cfg.state or "in_flight" not in obj:
+            return real_write(path, obj)
+
+        def fail_fsync(fd):
+            mode = svc.os.fstat(fd).st_mode
+            matches = (
+                (
+                    stat.S_ISDIR(mode)
+                    and "in_flight" in json.loads(
+                        w.cfg.state.read_text()
+                    )
+                )
+                if stage == "directory"
+                else stat.S_ISREG(mode)
+            )
+            if matches:
+                injected.append(stage)
+                raise OSError("injected boundary fsync failure")
+            return real_fsync(fd)
+
+        with monkeypatch.context() as m:
+            m.setattr(svc.os, "fsync", fail_fsync)
+            return real_write(path, obj)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_write_json", fail_boundary)
+
+        with pytest.raises(OSError):
+            w.tick()
+
+    assert injected == [stage]
+    assert not w.review_calls
+
+    if stage == "directory":
+        state = json.loads(w.cfg.state.read_text())
+        assert "in_flight" in state
+        assert w.tick()["outcome"] == "REVIEW_UNKNOWN"
+        assert w.tick()["outcome"] == "ALREADY_DECIDED"
+        assert not w.review_calls
+
+
+def test_legacy_unresolved_attempts_block_migration(w):
+    sha = "a" * 40
+    original = json.dumps({
+        "attempts": {sha: 1},
+        "done": {},
+    })
+
+    w.cfg.state.write_text(original)
+
+    with pytest.raises(rg.Refused, match="unresolved attempts"):
+        w.tick()
+
+    assert w.cfg.state.read_text() == original
+    assert not w.review_calls
+    assert not w.check_calls
+
+
+def test_legacy_completed_decisions_survive_migration(w):
+    sha = "a" * 40
+    base = "b" * 40
+
+    original = {
+        "attempts": {sha: 1},
+        "done": {sha: "REVIEW_REFUSED"},
+        "rejected_on": {base: 1},
+    }
+
+    w.cfg.state.write_text(json.dumps(original))
+
+    w.tick()
+
+    state = json.loads(w.cfg.state.read_text())
+
+    assert state["state_version"] == 2
+
+    for key, value in original.items():
+        assert state[key] == value
+
+    assert not w.review_calls
+
+
+@pytest.mark.parametrize("version", [0, 3, True, "2", None])
+def test_unsupported_gateway_state_version_is_refused(w, version):
+    original = json.dumps({"state_version": version})
+    w.cfg.state.write_text(original)
+
+    with pytest.raises(rg.Refused, match="state version"):
+        w.tick()
+
+    assert w.cfg.state.read_text() == original
+    assert not w.review_calls
+    assert not w.check_calls
+
+
+@pytest.mark.parametrize("field", ["attempts", "rejected_on"])
+@pytest.mark.parametrize("value", [-1, True, "1", None])
+def test_invalid_gateway_state_counters_are_refused(
+    w, field, value
+):
+    original = json.dumps({
+        "state_version": 2,
+        field: {"a" * 40: value},
+    })
+
+    w.cfg.state.write_text(original)
+
+    with pytest.raises(rg.Refused, match="malformed gateway counters"):
+        w.tick()
+
+    assert w.cfg.state.read_text() == original
+    assert not w.review_calls
+    assert not w.check_calls
+
+
+@pytest.mark.parametrize("field,value", [
+    ("sha", "invalid"),
+    ("parent_sha", "invalid"),
+    ("sequence", 0),
+    ("sequence", True),
+    ("sequence", -1),
+    ("name", "../unexpected"),
+    ("kind", "unknown"),
+    ("payload_sha256", "invalid"),
+    ("signature_sha256", None),
+])
+def test_publication_invalid_metadata_is_refused(
+    w, field, value
+):
+    sha = "a" * 40
+
+    publication = {
+        "sha": sha,
+        "parent_sha": "b" * 40,
+        "sequence": 16,
+        "name": f"000016-{sha}",
+        "kind": "gateway",
+        "payload_sha256": "c" * 64,
+        "signature_sha256": "d" * 64,
+    }
+
+    publication[field] = value
+
+    svc._write_json(w.cfg.state, {
+        "state_version": 2,
+        "done": {sha: "PUBLICATION_PENDING"},
+        "publication": publication,
+    })
+
+    before = w.cfg.state.read_bytes()
+
+    with pytest.raises(svc.rg.Refused):
+        svc._read_state(w.cfg.state)
+
+    assert w.cfg.state.read_bytes() == before
+    assert not w.review_calls
+
+
+@pytest.mark.parametrize("kind", ["gateway", "founder"])
+def test_publication_metadata_survives_waiting(w, kind):
+    sha = "a" * 40
+
+    publication = {
+        "sha": sha,
+        "parent_sha": "b" * 40,
+        "sequence": 16,
+        "name": f"000016-{sha}",
+        "kind": kind,
+        "payload_sha256": "c" * 64,
+        "signature_sha256": (
+            "d" * 64 if kind == "gateway" else None
+        ),
+    }
+
+    svc._write_json(w.cfg.state, {
+        "state_version": 2,
+        "done": {sha: "PUBLICATION_PENDING"},
+        "publication": publication,
+    })
+
+    for _ in range(3):
+        assert w.tick()["outcome"] == "WAITING"
+
+        state = svc._read_state(w.cfg.state)
+
+        assert state["publication"] == publication
+        assert state["done"][sha] == "PUBLICATION_PENDING"
+
+    assert not w.review_calls
+    assert not w.check_calls
+
+
+def test_publication_missing_metadata_is_refused(w):
+    svc._write_json(w.cfg.state, {
+        "state_version": 2,
+        "done": {
+            "a" * 40: "PUBLICATION_PENDING",
+        },
+    })
+
+    with pytest.raises(svc.rg.Refused):
+        svc._read_state(w.cfg.state)
+
+    assert not w.review_calls
+
+
+def test_publication_hashes_match_gateway_artifacts(
+    w, monkeypatch
+):
+    import hashlib
+
+    w.commit("change", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+
+    real_write = svc._write_json
+
+    def fail_final_state(path, obj):
+        if (
+            path == w.cfg.state
+            and obj.get("last", {}).get("outcome") == "SIGNED"
+        ):
+            raise OSError("injected final state failure")
+
+        return real_write(path, obj)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_write_json", fail_final_state)
+
+        with pytest.raises(OSError):
+            w.tick()
+
+    state = svc._read_state(w.cfg.state)
+    publication = state["publication"]
+
+    assert publication["kind"] == "gateway"
+    assert state["done"][publication["sha"]] == "PUBLICATION_PENDING"
+
+    name = publication["name"]
+
+    manifest = w.cfg.outbox / f"{name}.json"
+    signature = w.cfg.outbox / f"{name}.sig"
+
+    assert manifest.is_file()
+    assert signature.is_file()
+
+    raw = manifest.read_bytes()
+    signed = signature.read_bytes()
+
+    assert hashlib.sha256(raw).hexdigest() == (
+        publication["payload_sha256"]
+    )
+
+    assert hashlib.sha256(signed).hexdigest() == (
+        publication["signature_sha256"]
+    )
+
+    payload = json.loads(raw)
+
+    for field in ("sha", "parent_sha", "sequence"):
+        assert payload[field] == publication[field]
+
+    assert w.tick()["outcome"] == "WAITING"
+    assert svc._read_state(w.cfg.state)["publication"] == publication
+    assert len(w.review_calls) == 1
+
+
+@pytest.mark.parametrize("boundary", [1, 2])
+def test_publication_signature_directory_failure_blocks_manifest(
+    w, monkeypatch, boundary
+):
+    import os
+
+    w.commit("change", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+
+    real_fsync = svc.os.fsync
+    failures = []
+
+    def fail_signature_directory(fd):
+        st = os.fstat(fd)
+
+        try:
+            target = w.cfg.outbox.stat()
+        except FileNotFoundError:
+            return real_fsync(fd)
+
+        if (
+            st.st_dev == target.st_dev
+            and st.st_ino == target.st_ino
+            and any(
+                not path.name.startswith(".")
+                for path in w.cfg.outbox.glob("*.sig")
+            )
+        ):
+            failures.append(True)
+            if len(failures) == boundary:
+                raise OSError("injected outbox directory fsync failure")
+
+        return real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc.os, "fsync", fail_signature_directory)
+
+        with pytest.raises(
+            OSError,
+            match="injected outbox directory fsync failure",
+        ):
+            w.tick()
+
+    assert len(failures) == boundary
+
+    state = svc._read_state(w.cfg.state)
+    publication = state["publication"]
+    name = publication["name"]
+
+    assert publication["kind"] == "gateway"
+    assert (w.cfg.outbox / f"{name}.sig").is_file()
+    manifest = w.cfg.outbox / f"{name}.json"
+
+    assert manifest.exists() == (boundary == 2)
+
+    if boundary == 2:
+        import hashlib
+        assert hashlib.sha256(manifest.read_bytes()).hexdigest() == (
+            publication["payload_sha256"]
+        )
+
+    assert state["done"][publication["sha"]] == "PUBLICATION_PENDING"
+
+    for _ in range(2):
+        assert w.tick()["outcome"] == "WAITING"
+        assert svc._read_state(w.cfg.state)["publication"] == publication
+
+    assert len(w.review_calls) == 1
+
+
+def test_publication_founder_draft_hash_and_recovery(
+    w, monkeypatch
+):
+    import hashlib
+
+    w.commit("change", **{"docs/HANDOFF.md": "new\n"})
+    w.push()
+
+    real_write = svc._write_json
+
+    captured = []
+
+    def fail_founder_final(path, obj):
+        if path.parent == w.cfg.founder_queue:
+            captured.append(obj)
+            return real_write(path, obj)
+
+        if (
+            path == w.cfg.state
+            and obj.get("last", {}).get("outcome")
+            == "FOUNDER_REQUIRED"
+        ):
+            raise OSError("injected founder final state failure")
+
+        return real_write(path, obj)
+
+    # Exercise the founder path through an earlier rejection
+    # on the same release base.
+    ledger = json.loads(w.cfg.ledger.read_text())
+    parent = svc.rg.chain_parent(ledger)
+
+    svc._write_json(w.cfg.state, {
+        "state_version": 2,
+        "rejected_on": {parent: 1},
+    })
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_write_json", fail_founder_final)
+
+        with pytest.raises(
+            OSError,
+            match="injected founder final state failure",
+        ):
+            w.tick()
+
+    state = svc._read_state(w.cfg.state)
+    publication = state["publication"]
+
+    assert publication["kind"] == "founder"
+    assert publication["signature_sha256"] is None
+    assert len(captured) == 1
+
+    draft = w.cfg.founder_queue / (
+        publication["name"] + ".json"
+    )
+
+    assert draft.is_file()
+
+    payload = json.loads(draft.read_text())
+
+    assert payload == captured[0]
+    assert payload["approver"] == "founder"
+
+    assert hashlib.sha256(
+        svc.rg.canonical(payload)
+    ).hexdigest() == publication["payload_sha256"]
+
+    for field in ("sha", "parent_sha", "sequence"):
+        assert payload[field] == publication[field]
+
+    assert state["done"][publication["sha"]] == (
+        "PUBLICATION_PENDING"
+    )
+
+    for _ in range(2):
+        assert w.tick()["outcome"] == "WAITING"
+        assert svc._read_state(
+            w.cfg.state
+        )["publication"] == publication
+
+    assert len(w.review_calls) == 1
+
+
+def test_durable_mkdir_persists_nested_directories(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "first" / "second"
+    calls = []
+    real_sync = svc._fsync_directory
+
+    def observe(path):
+        assert path.is_dir()
+        calls.append(path)
+        return real_sync(path)
+
+    monkeypatch.setattr(svc, "_fsync_directory", observe)
+
+    svc._durable_mkdir(target)
+
+    assert target.is_dir()
+    assert target.parent in calls
+    assert target in calls
+    assert tmp_path in calls
+    assert calls[-2:] == [target, target.parent]
+
+
+@pytest.mark.parametrize("boundary", ["directory", "parent"])
+def test_durable_mkdir_fsync_failure_prevents_json_publication(
+    tmp_path, monkeypatch, boundary
+):
+    target = tmp_path / "new-directory"
+    payload = target / "state.json"
+    real_sync = svc._fsync_directory
+    injected = []
+
+    def fail_sync(path):
+        expected = (
+            target if boundary == "directory"
+            else target.parent
+        )
+
+        if target.exists() and path == expected:
+            injected.append(path)
+            raise OSError("injected directory creation fsync failure")
+
+        return real_sync(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_fsync_directory", fail_sync)
+
+        with pytest.raises(
+            OSError,
+            match="injected directory creation fsync failure",
+        ):
+            svc._write_json(payload, {"value": 1})
+
+    assert len(injected) == 1
+    assert not payload.exists()
+
+    svc._write_json(payload, {"value": 1})
+
+    assert json.loads(payload.read_text()) == {"value": 1}
+
+
+def test_outbox_creation_fsync_failure_never_repeats_review(
+    w, monkeypatch
+):
+    w.commit("change", **{"docs/HANDOFF.md": "new\\n"})
+    w.push()
+
+    real_sync = svc._fsync_directory
+    injected = []
+
+    def fail_sync(path):
+        if path == w.cfg.outbox:
+            injected.append(path)
+            raise OSError("injected outbox creation fsync failure")
+
+        return real_sync(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_fsync_directory", fail_sync)
+
+        with pytest.raises(
+            OSError,
+            match="injected outbox creation fsync failure",
+        ):
+            w.tick()
+
+    assert len(injected) == 1
+    assert len(w.review_calls) == 1
+    assert not list(w.cfg.outbox.glob("*.json"))
+    assert not list(w.cfg.outbox.glob("*.sig"))
+
+    state = svc._read_state(w.cfg.state)
+    assert "in_flight" in state
+
+    assert w.tick()["outcome"] == "REVIEW_UNKNOWN"
+    assert w.tick()["outcome"] == "ALREADY_DECIDED"
+    assert len(w.review_calls) == 1
+
+
+@pytest.mark.parametrize("boundary", ["ancestor", "ancestor_parent"])
+def test_nested_directory_retry_persists_ancestors(
+    tmp_path, monkeypatch, boundary
+):
+    ancestor = tmp_path / "first"
+    target = ancestor / "second"
+    payload = target / "state.json"
+
+    real_sync = svc._fsync_directory
+    injected = []
+    observed = []
+
+    expected = (
+        ancestor if boundary == "ancestor"
+        else ancestor.parent
+    )
+
+    def fail_sync(path):
+        if ancestor.exists() and path == expected:
+            injected.append(path)
+            raise OSError("injected ancestor fsync failure")
+        return real_sync(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc, "_fsync_directory", fail_sync)
+
+        with pytest.raises(
+            OSError, match="injected ancestor fsync failure"
+        ):
+            svc._write_json(payload, {"value": 1})
+
+    assert len(injected) == 1
+    assert ancestor.is_dir()
+    assert not payload.exists()
+
+    def observe(path):
+        observed.append(path)
+        return real_sync(path)
+
+    monkeypatch.setattr(svc, "_fsync_directory", observe)
+
+    svc._write_json(payload, {"value": 1})
+
+    assert json.loads(payload.read_text()) == {"value": 1}
+    assert ancestor.parent in observed
+    assert ancestor in observed
+    assert target in observed
+    assert observed.index(ancestor) < observed.index(target)

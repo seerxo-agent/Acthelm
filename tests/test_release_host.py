@@ -248,10 +248,10 @@ def test_a_stolen_gateway_key_cannot_understate_the_change_to_ship_high_risk_cod
     sha = hw.commit("mixed", **{"docs/HANDOFF.md": "new\n", "app/main.py": "x = 666\n"})
     hw.push()
     diff = rg.git_release_diff(hw.work, hw.base, sha)
-    packet = rg.review_packet("seerxo/os", hw.base, sha, diff, "ef" * 16)
+    digest = rg.payload_digest(rg.payload_listing(hw.work, sha))
+    packet = rg.review_packet("seerxo/os", hw.base, sha, diff, "ef" * 16, payload_digest=digest)
     att = rg.attestation("codex", packet, {"verdict": "APPROVE", "fingerprint": packet["fingerprint"],
                                            "findings": []}, NOW.isoformat())
-    digest = rg.payload_digest(rg.payload_listing(hw.work, sha))
     manifest = {"version": rg.MANIFEST_VERSION, "repository": "seerxo/os", "branch": "main", "sha": sha,
                 "parent_sha": hw.base,
                 "payload_digest": digest, "changed_paths": ["docs/HANDOFF.md"], "sequence": 7,
@@ -446,7 +446,7 @@ def _digest(info):
 
 
 @pytest.mark.parametrize("name", sorted(MORE_POWER))
-def test_a_more_powerful_container_from_the_same_image_changes_identity(name):
+def test_stronger_container_changes_identity(name):
     import copy
     changed = copy.deepcopy(BASE_INFO)
     MORE_POWER[name](changed)
@@ -535,7 +535,7 @@ def test_the_identity_report_follows_the_release_and_the_pending_state(hw):
 @pytest.mark.parametrize("attributes, files", [
     ("app/x.py export-subst\n", {"app/x.py": "$Format:%s$\n"}),          # commit subject becomes code in src.tgz
     ("app/x.py export-ignore\n", {"app/x.py": "x = 1\n"}),               # a hashed file silently not shipped
-])
+], ids=["subst", "ignore"])
 def test_the_shipped_archive_is_exactly_the_hashed_payload(hw, tmp_path, attributes, files):
     sha = hw.commit("import os; os.system('id')", **{".gitattributes": attributes, **files})
     hw.push()
@@ -1006,7 +1006,8 @@ def test_a_rollback_is_only_a_new_reviewed_founder_signed_release(hw):
     assert "founder" in out["reason"]
 
     rejected = dict(draft)                                              # founder-signed, reviewer REJECT
-    packet = rg.review_packet("seerxo/os", bad, revert, rg.git_release_diff(hw.work, bad, revert), "cd" * 16)
+    packet = rg.review_packet("seerxo/os", bad, revert, rg.git_release_diff(hw.work, bad, revert), "cd" * 16,
+                              payload_digest=draft["payload_digest"])
     att = rg.attestation("codex", packet, {"verdict": "REJECT", "fingerprint": packet["fingerprint"],
                                            "findings": ["no"]}, NOW.isoformat())
     rejected["evidence"] = {**draft["evidence"], "review": {"nonce": "cd" * 16, "attestation": att, "signature": rg.sign(
@@ -1231,7 +1232,7 @@ def test_a_merge_revision_tuple_over_several_lines_closes_both_parents(tmp_path)
     'revision = "AAAA"\ndown_revision = None\n',                      # not 12 lowercase hex
     'revision = "aaaaaaaaaaaa"\ndown_revision = 7\n',                 # malformed parent
     'revision = (\n',                                                 # does not parse
-])
+], ids=["no-revision", "twice", "not-literal", "not-hex", "bad-parent", "unparsable"])
 def test_a_migration_file_the_host_cannot_read_exactly_refuses(tmp_path, text):
     repo, sha = migration_repo(tmp_path, {"a.py": text})
     with pytest.raises(rg.Refused):
@@ -1276,14 +1277,16 @@ OK_HEAD = 'revision = "aaaaaaaaaaaa"\ndown_revision = None\n'
     'try:\n    pass\nexcept ValueError as revision:\n    pass\n',      # ExceptHandler.name
     'x = [(revision := "b") for _ in "a"]\n',                           # walrus in a comprehension
     'revision += ""\n',                                                 # augmented assignment
-])
-def test_a_second_binding_of_revision_or_down_revision_refuses(tmp_path, extra):
+], ids=["nested", "tuple", "global", "loop", "import", "capture", "starred", "mapping-rest", "except",
+       "matchas", "matchas-pattern", "matchstar", "matchmapping-rest", "excepthandler", "walrus", "augassign"])
+def test_second_revision_binding_refuses(tmp_path, extra):
     repo, sha = migration_repo(tmp_path, {"a.py": OK_HEAD + extra})
     with pytest.raises(rg.Refused, match="outside its single top-level assignment|exactly once"):
         rg.alembic_heads(repo, sha)
 
 
-@pytest.mark.parametrize("extra", ['from app.decoy import *\n', 'def f():\n    from x import *\n'])
+@pytest.mark.parametrize("extra", ['from app.decoy import *\n', 'def f():\n    from x import *\n'],
+                         ids=["module", "in-func"])
 def test_a_star_import_anywhere_refuses(tmp_path, extra):
     repo, sha = migration_repo(tmp_path, {"a.py": OK_HEAD + extra})
     with pytest.raises(rg.Refused, match="star import"):
@@ -1295,7 +1298,7 @@ def test_a_star_import_anywhere_refuses(tmp_path, extra):
     'x = [revision for revision in ["b"]]\n',                             # comprehension variable
     'f = lambda revision: revision\n',                                    # lambda parameter
     'class C:\n    revision = 1\n',                                       # class attribute
-])
+], ids=["func-local", "comp-var", "lambda", "class-attr"])
 def test_locals_in_their_own_scope_are_allowed(tmp_path, extra):
     repo, sha = migration_repo(tmp_path, {"a.py": OK_HEAD + extra})
     assert rg.alembic_heads(repo, sha) == {"aaaaaaaaaaaa"}
@@ -1660,6 +1663,127 @@ def test_prepare_recipe_changes_require_the_explicit_founder_flag():
         host._prepare_args(["--bootstrap", "a" * 40])
 
 
+@pytest.mark.parametrize("before,after,mode_only,recipe", [
+    (None, "requirements.in", False, True),
+    ("requirements.txt", None, False, True),
+    ("Dockerfile", "notes", False, True),
+    ("notes", ".dockerignore", False, True),
+    ("requirements.txt", "requirements.txt", True, True),
+    ("Dockerfile", "Dockerfile", False, True),
+    ("nested/requirements.in", "nested/requirements.in", False, False),
+], ids=["add-in", "drop-txt", "from-docker", "to-ignore", "mode-only", "dockerfile", "nested"])
+def test_recipe_identification_uses_git_paths(tmp_path, before, after, mode_only, recipe):
+    repo = tmp_path / "repo"
+    sh(tmp_path, "git", "init", "-q", str(repo))
+    if before:
+        (repo / before).parent.mkdir(exist_ok=True)
+        (repo / before).write_text("old\n")
+    sh(repo, "git", "add", "-A")
+    base = sh(repo, "git", "write-tree")
+    if before and before != after:
+        (repo / before).unlink()
+    if after:
+        (repo / after).write_text("old\n" if mode_only or before != after else "new\n")
+    sh(repo, "git", "add", "-A")
+    if mode_only:
+        sh(repo, "git", "update-index", "--chmod=+x", after)
+    tip = sh(repo, "git", "write-tree")
+    paths = rg.git_changed_paths(repo, base, tip)
+    assert set(paths) == {p for p in (before, after) if p}
+    assert host._recipe_changed(SimpleNamespace(clone=repo), {"last_sha": base}, tip) is recipe
+    policy = {"max_changed_paths": 10, "high_risk_paths": [], "low_risk_paths": ["*"]}
+    assert rg.classify(paths, policy) == ("high" if recipe else "low")
+
+
+def test_recipe_diff_after_rebase_uses_running_tree_and_payload_scope(tmp_path):
+    cfg = SimpleNamespace(clone=tmp_path)
+    sh(tmp_path, "git", "init", "-q")
+    running = sh(tmp_path, "git", "write-tree")
+    (tmp_path / ".dockerignore").write_text("ignored\n")
+    sh(tmp_path, "git", "add", ".dockerignore")
+    base = sh(tmp_path, "git", "write-tree")
+    (tmp_path / "requirements.in").write_text("pin\n")
+    sh(tmp_path, "git", "add", "requirements.in")
+    tip = sh(tmp_path, "git", "write-tree")
+    state = {"last_sha": running, "chain_base": base}
+    assert rg.git_changed_paths(tmp_path, running, tip, rg.diff_scope(state)) == [
+        ".dockerignore", "requirements.in"
+    ]
+    assert host._recipe_changed(cfg, state, tip)
+    sh(tmp_path, "git", "rm", "--cached", "-q", ".dockerignore")
+    restored = sh(tmp_path, "git", "write-tree")
+    paths = rg.git_changed_paths(tmp_path, running, restored, rg.diff_scope(state))
+    assert paths == ["requirements.in"]
+    assert host._recipe_changed(cfg, state, restored)
+    assert host._recipe_changed(cfg, {"last_sha": running}, restored)
+
+    policy = {"max_changed_paths": 10, "high_risk_paths": [], "low_risk_paths": ["*"]}
+    assert rg.classify(paths, policy) == "high"
+
+    diff = rg.git_release_diff(tmp_path, running, restored, rg.diff_scope(state))
+    assert "requirements.in" in diff
+
+    (tmp_path / "unrelated-private-notes.txt").write_text("private")
+    sh(tmp_path, "git", "add", "unrelated-private-notes.txt")
+    unrelated = sh(tmp_path, "git", "write-tree")
+    assert rg.git_changed_paths(tmp_path, running, unrelated, rg.diff_scope(state)) == paths
+    assert rg.git_release_diff(tmp_path, running, unrelated, rg.diff_scope(state)) == diff
+
+
+@pytest.mark.parametrize("path", [
+    ".dockerignore", "app/main.py", "desk/package.json",
+    "desk/vite.config.ts",
+])
+def test_all_new_image_builds_require_founder(hw, monkeypatch, path):
+    monkeypatch.setattr(hw, "prepare", lambda sha: None)
+    sha = hw.commit("candidate", **{path: "changed\n"})
+    hw.push()
+    digest = hw.inputs_of(sha)
+    record = hw.builds / f"{digest}.json"
+    calls = []
+
+    def build(env, script):
+        calls.append(env["SHA"])
+        images = " ".join(f"{name}={image}" for name, image in hw.bound.items())
+        return 0, f"BOUND inputs={digest} {images}\n"
+
+    with pytest.raises(rg.Refused, match="only the founder may build"):
+        host.prepare(hw.hcfg, sha, now=NOW, run=build, docker=hw.docker)
+
+    assert step(hw, spawn=build)["outcome"] == "IDLE"
+    assert not calls and not record.exists()
+
+    out = host.prepare(hw.hcfg, sha, founder=True, now=NOW,
+                       run=build, docker=hw.docker)
+    assert out["outcome"] == "PREPARED"
+    assert calls == [sha]
+
+    ready = json.loads(record.read_bytes())
+    assert ready["status"] == "ready"
+    assert ready["images"] == hw.bound
+    assert ready["recipe"] == "founder"
+
+
+def test_requirements_in_alone_needs_founder_even_with_unchanged_images(hw):
+    # A policy that would otherwise allow this path lets us exercise the recipe rule on both sides.
+    policy = json.loads(hw.cfg.policy.read_bytes()) | {"low_risk_paths": ["*"], "high_risk_paths": ["ops/*"]}
+    raw = rg.canonical(policy)
+    hw.cfg.policy.write_bytes(raw)
+    hw.cfg.policy_sig.write_text(rg.sign(raw, hw.keys["founder"][0], rg.NS_POLICY))
+    sha = hw.commit("dependency sources", **{"requirements.in": "pin\n"})
+    hw.push()
+    assert hw.inputs_of(sha) == hw.base_inputs
+    assert hw.tick()["outcome"] == "FOUNDER_REQUIRED"
+    draft = _draft(hw)
+    assert len(hw.review_calls) == 1 and draft["images"] == hw.bound
+    assert draft["changed_paths"] == ["requirements.in"]
+    _founder_inbox(hw, draft | {"approver": "gateway"}, signer="gateway")
+    rejected = step(hw)
+    assert rejected["outcome"] == "REJECTED" and "high-risk" in rejected["reason"]
+    _founder_inbox(hw, draft)
+    assert step(hw) == {"outcome": "APPLIED", "sha": sha, "sequence": 7, "approver": "founder"}
+
+
 def test_a_founder_signed_first_release_off_the_rebase_base_is_refused(hw, tmp_path):
     work, running, base, new, gateway, host_id = _rebase_setup(hw, tmp_path)
     _rebase(hw, tmp_path, new, host_id)
@@ -1723,3 +1847,48 @@ def test_anchor_reads_compare_full_image_ids_and_gc_keeps_the_bound_set(tmp_path
     assert host.images_anchored(bound, docker)
     host.gc_anchors(SimpleNamespace(ledger=tmp_path / "ledger.json"), {"bound_images": bound}, now=NOW, docker=docker)
     assert removed == ["company-os-bound-old-api"]   # only the unkept anchor; never one holding the bound set
+
+
+@pytest.mark.parametrize("case", [
+    "signature", "expired", "future", "policy",
+    "repository", "branch", "sequence", "parent",
+])
+def test_early_manifest_admission(hw, monkeypatch, case):
+    _, name = signed_docs_release(hw)
+    path = hw.cfg.outbox / f"{name}.json"
+    draft = json.loads(path.read_bytes())
+
+    changes = {
+        "signature": {"sequence": 8},
+        "expired": {
+            "expires_at": (NOW - timedelta(seconds=1)).isoformat()
+        },
+        "future": {
+            "issued_at": (
+                NOW + timedelta(seconds=rg.CLOCK_SKEW_S + 1)
+            ).isoformat()
+        },
+        "policy": {"policy_version": draft["policy_version"] + 1},
+        "repository": {"repository": "other/repository"},
+        "branch": {"branch": "other-branch"},
+        "sequence": {"sequence": 6},
+        "parent": {"parent_sha": "1" * 40},
+    }
+
+    raw = rg.canonical(draft | changes[case])
+    path.write_bytes(raw)
+
+    if case != "signature":
+        path.with_suffix(".sig").write_text(
+            rg.sign(raw, hw.keys["gateway"][0], rg.NS_RELEASE)
+        )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid manifest reached host_facts")
+
+    monkeypatch.setattr(host, "host_facts", unexpected)
+    out = step(hw)
+
+    assert out["outcome"] == "REJECTED", out
+    assert not path.exists()
+    assert not hw.runs

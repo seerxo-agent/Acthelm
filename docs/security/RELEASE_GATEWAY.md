@@ -67,13 +67,12 @@ path or a migration, because the host re-classifies the change from its own diff
 2. Gateway fetches the exact commit into its own clone, computes the payload digest with the same file list and
    `sha256  path` listing as `deploy-company-os.sh`, and the changed paths since the last applied release.
 3. Gateway runs the checks itself in an offline container from its own image (reuses the Stage C checks container:
-   `--network=none`, read-only), never trusting the repository's workflow results. When `desk/` or `app/static`
-   changes it also rebuilds `app/static` from `desk/` offline and requires byte equality; the reviewer then reads
-   the `desk/` sources instead of the minified bundle ([DESK_BUNDLE_RELEASE.md](DESK_BUNDLE_RELEASE.md)).
+   `--network=none`, read-only), never trusting the repository's workflow results.
 4. Gateway asks `company-review-signer` over its Unix socket (`POST /review`, gateway-signed, fresh, single-use
    nonce) to review the exact diff from the applied release. The signer builds the prompt itself
    (`RELEASE_REVIEW_PROMPT` + packet), asks `company-reasoner` /run on review-net, accepts only an answer with the
-   exact schema, a known verdict and this packet's fingerprint, and signs an attestation (namespace `seerxo-review`)
+   exact schema, a known verdict, this packet's fingerprint and findings with an allowlisted reason code, a location
+   resolving in this diff and a bounded claim, and signs an attestation (namespace `seerxo-review`)
    binding reviewer, packet digest (diff, commits, nonce), instruction digest, verdict and fingerprint. A caller can
    send no verdict, no prompt and no extra field. The gateway builds the manifest and calls `gateway_approve`.
    Low risk → signs with namespace `seerxo-release`. High risk → queues for the founder.
@@ -83,6 +82,40 @@ path or a migration, because the host re-classifies the change from its own diff
    rename lists both paths and no name is C-quoted), mark the ledger `pending`, apply with the existing driver,
    require production to run exactly the new release, append to the history, record. A crash, a failed apply or a
    wrong post-apply identity leaves `pending`: every later release is refused until the founder reconciles.
+
+The gateway decides a release whose review request would exceed company-reasoner's body limit (for the signer's own
+provider and timeout, `rg.REVIEW_PROVIDER`/`REVIEW_TIMEOUT_S`) once, before any check or reviewer call.
+
+Signer readiness. A newly created signer nonce store refuses every review for `rg.SIGNER_NOT_READY_MAX_S` (twice the
+clock skew), because a previous signer may have accepted nonces that are still fresh. That refusal is one exact answer:
+HTTP 503 with reason `rg.SIGNER_NOT_READY` and a `retry_after_s` inside the window. The reviewer was not asked, so the
+gateway records WAITING and does not count the attempt, but only while the commit's first such refusal is at most
+`SIGNER_NOT_READY_MAX_S` ago. Past that, and for every other 503 or refusal, the attempt counts toward `MAX_ATTEMPTS`
+as before. A signer cutover therefore cannot exhaust a candidate's attempts while the new signer waits out its window,
+and the wait stays bounded.
+
+Dependency admission is not part of this release (deferred). The production baseline's dependency controls are
+unchanged: pinned `requirements.txt`, the `dependency-scan` workflow (OSV on dependency changes and weekly) and the
+mandatory CI gates. A mandatory per-release OSV admission check (a fresh, host-acknowledged OSV observation for every
+release, a revert included) was proposed for this release and is deferred: it made every release, a corrective revert
+included, depend on an external service. It is a future security enhancement that needs its own design and review; it
+is not delivered.
+
+All new image preparation requires explicit `prepare --founder`.
+Unattended pre-sign builds are disabled because repository-controlled build
+inputs can execute code even when the dependency recipe is unchanged.
+
+Recipe classification covers `Dockerfile`, `requirements.txt`,
+`requirements.in` and `.dockerignore`, including renames and mode changes.
+Existing image binding, trusted checks, independent review and manifest
+verification remain mandatory.
+
+After a rebase, the release review scope includes the deployed payload
+and all four recipe paths, including `requirements.in`. Recipe changes
+outside the deployed payload are therefore still independently reviewed
+and require founder authorization.
+On the normal chain all paths count. For the first release after a rebase, the comparison starts at the
+running commit and covers the deployed payload plus all recipe paths.
 
 ## What the host verifier refuses (each has a test)
 
@@ -259,7 +292,9 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   `docker` (H1), since a Docker-socket holder could recreate a container with the recorded image ID.
   Not covered by identity: `company-review-signer`, `company-reasoner-egress`, `company-postgres`, `cloudflared`,
   the host's `.env` and cron. The deploy driver does not recreate `company-review-signer`, so how the signer image is
-  updated and pinned is UNKNOWN (H6 relies on it).
+  updated and pinned requires a separate founder-controlled installation.
+  See [Review protocol transition](REVIEW_PROTOCOL_V2_TRANSITION.md).
+  The signer is not included in the four-image manifest binding.
 - H8 (root-side layout) Before anything is read or written, every step and every founder bootstrap/recover
   command checks (`untrusted_layout`) that each of these is a real directory (no symlink in any existing component),
   owned by root and not group- or world-writable, as are all its parents: the ledger's directory
@@ -291,20 +326,65 @@ read the ledger or report; now 0640 with the directory's group (regression test 
   checks of the readiness workflow are not the release authority.
 - G2 (done in code, 2026-10-17; key moved to company-review-signer by F1): reviews are signed by a key that only the signer holds and are bound to
   the exact release diff and a gateway nonce; database review rows are no longer evidence. The reviewer public key is enrolled in the signed policy.
-- G3 (done in code, 2026-10-17): `app/release_gateway_service.py`, one candidate per tick: fetch main into its own
-  clone; stop unless main descends from the applied release; changed paths, diff and payload digest
-  (`payload_listing`, the deploy script's exact file list) from its own clone; its own checks; a signed review with
-  a fresh nonce; LOW → `gateway_approve` + sign → outbox (`.json` renamed in last); HIGH, migration or auto-release
-  off → unsigned draft in the founder queue. Each commit is decided once (no repeated checks or model calls);
-  infrastructure failures retry at most `MAX_ATTEMPTS` times; a pending host release or no applied release stops it.
-  After the reviewer rejects a candidate, every later candidate on the same release base goes to the founder (a
-  trivial new commit does not buy a new review). A review whose outcome is unknown (a transport error or a 502/500 after the signer may have
-  asked the model) counts the same as a rejection on that base and decides the commit (REVIEW_UNKNOWN); only a review
-  that was certainly not asked (no socket, connect error, signer 400/403/409/503) is retried, bounded. The state file
-  is fsynced with its directory, and the attempt is counted before checks and review run. Ticks hold an exclusive lock; a malformed state file refuses;
-  freshness of the review and the manifest's lifetime start after the review, not at the start of the tick; git
-  runs without hooks or textconv. The systemd timer, the gateway user, its clone credential (the
-  clone must be the gateway user's own, mode 0700) and its checks container are set up by the owner on the host (H2, H4, H5). A signed manifest the host has not applied before it expires needs the founder.
+- G3 (gateway review and publication durability):
+  `app/release_gateway_service.py` processes one candidate per tick
+  under an exclusive lock. It computes the candidate's exact diff,
+  changed paths and payload digest, runs trusted checks, and requests
+  a signed review bound to a fresh nonce.
+
+  Before contacting the signer, the gateway durably records an
+  `in_flight` entry containing the candidate SHA, release base and nonce.
+  An interrupted review is recovered as REVIEW_UNKNOWN before another
+  candidate is selected. The original release base receives a rejection
+  count, and the interrupted candidate is not reviewed again.
+
+  The release base here is `chain_parent(ledger)`, the commit the
+  candidate must descend from, as for every rejection count and for the
+  check that routes later candidates on that base to the founder. It
+  equals the running release (`last_sha`) except right after a `rebase`.
+  There it is the new repository's base commit, whose tree is exactly the
+  running release's tree, while the review diff is still computed from
+  `last_sha`. Both name the same release state, so a rejection counts
+  against the base the next candidates continue from. After a rebase no
+  release is gateway-signed anyway (`chain_base` set): the founder decides.
+
+  Only failures known to occur before the reviewer was asked may clear
+  the in-flight entry and enter the existing bounded retry path.
+  Final decisions and removal of the in-flight entry are persisted
+  together. State writes fsync both the file and its directory.
+
+  Before exposing a signed manifest or founder draft, the gateway
+  persists PUBLICATION_PENDING. Successful publication is followed
+  by the corresponding SIGNED or FOUNDER_REQUIRED decision.
+  An interrupted publication blocks subsequent gateway processing.
+  The gateway does not infer whether the host consumed the manifest
+  and does not automatically republish it or repeat the review.
+
+  State version 2 preserves completed legacy decisions and counters.
+  Legacy states with unresolved positive attempt counts are refused
+  until founder reconciliation. Unsupported versions and malformed
+  counters or in-flight records are refused.
+
+  Later candidates on a release base with a recorded rejection
+  require founder approval rather than automatic release.
+
+  Recovery requires the founder to stop the gateway timer, preserve
+  the original state and review evidence, inspect the host ledger,
+  pending transaction, identity report, outbox and founder queue,
+  and establish the actual publication outcome before authorizing
+  any state repair. An uncertain outcome must not be converted into
+  an approval or permission to repeat a review.
+
+  State files must not be deleted or reset as a recovery mechanism.
+  The protocol assumes preservation of the trusted gateway state;
+  deletion or rollback of that state is not covered by the
+  interrupted-review recovery guarantee.
+
+  Freshness of the review and manifest lifetime start after the
+  review. Git runs without hooks or textconv. Existing host identity,
+  policy, image binding and release admission requirements remain
+  mandatory.
+
 - Host liveness (F2–F4, founder-approved 2026-10-18, done in code): F2 every failure once `pending` names the
   manifest is APPLY_FAILED with the manifest and signature kept; an invalid entry is REJECTED; infrastructure before
   pending (fetch, git, unreadable policy) is RETRY_LATER with nothing moved. F3 the release directory is
@@ -391,3 +471,72 @@ checked against a root-written `bootstrap: true` ready record (`prepare --founde
 applied, `install-release-bundle.py install <applied SHA>` installs its bundle. Without pins the driver ABORTs and
 nothing changes. (The 2026-10-31 public cutover instead used a one-time founder-signed exception; it is not a
 supported procedure.)
+
+
+### Interrupted publication reconciliation
+
+Before exposing a founder draft or signed gateway manifest,
+the gateway durably records PUBLICATION_PENDING together
+with publication metadata:
+
+- Candidate SHA and parent SHA.
+- Release sequence and artifact basename.
+- Publication kind: founder or gateway.
+- SHA-256 of the canonical payload.
+- SHA-256 of the gateway signature, or null for founder drafts.
+
+For gateway publication, the signature directory entry is
+synchronized before the manifest becomes visible. The
+directory is synchronized again after manifest publication.
+
+Publication metadata survives subsequent WAITING ticks.
+Malformed, missing or inconsistent metadata is refused.
+An unresolved publication blocks further gateway processing.
+
+The founder must reconcile interrupted publication with
+review scheduling stopped and host activity accounted for.
+
+Preserve the gateway state, host ledger, identity report,
+visible artifacts, temporary artifacts and relevant logs.
+
+Compare artifact identity, sequence, parent and SHA-256
+against the persisted publication metadata.
+
+For founder drafts, hash the canonical JSON representation.
+For gateway artifacts, hash the exact manifest and signature
+bytes and independently verify the release signature.
+
+A matching hash establishes artifact consistency, not
+authorization, successful deployment or release acceptance.
+
+Inspect the host ledger and pending release state before
+concluding whether a manifest was consumed or applied.
+
+Missing artifacts do not establish that publication failed.
+Visible artifacts do not establish that deployment succeeded.
+
+Do not automatically republish, repeat the review, reset
+gateway state or infer approval from an interrupted operation.
+
+Resume scheduling only after a separately reviewed
+reconciliation procedure establishes the final disposition.
+
+These guarantees assume trusted persistent storage and
+durable, correctly provisioned publication directories.
+
+### Durable directory hierarchy
+
+Before publishing persistent gateway state or release
+artifacts, the gateway synchronizes the directory hierarchy,
+including existing ancestors.
+
+An interrupted directory creation must not permit JSON
+publication before directory durability is re-established.
+
+Directory synchronization failures propagate to the caller.
+The existing interrupted-review and publication recovery
+rules remain in force.
+
+This assumes a trusted filesystem supporting directory fsync.
+Fault-injection tests do not constitute physical power-loss
+verification.

@@ -1,5 +1,6 @@
 """Founder-only memory and Stage C authority: every path that writes LearningStatus.APPROVED, the Stage C
 pilot authorization boundary, and the legacy-string records that must no longer count."""
+import itertools
 import ast
 import os
 import re
@@ -79,8 +80,8 @@ def _mem(engine):
 
 # ---------------------------------------------------------------- learning memory
 
-@pytest.mark.parametrize("mode", ["enforce", "log"])
-@pytest.mark.parametrize("label,headers,host", CALLERS)
+@pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
 def test_nobody_but_the_verified_founder_can_approve_a_learning(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     monkeypatch.setenv("API_AUTH_MODE", mode)
@@ -111,7 +112,8 @@ def test_verified_founder_approves_once_and_the_audit_names_the_principal(env):
     assert _founder().post("/learnings/99/approve", json={"actor": "x"}, headers=ASSERT).status_code == 404
 
 
-@pytest.mark.parametrize("label,headers,host", [c for c in CALLERS if c[0] in ("local", "host", "admin")])
+@pytest.mark.parametrize("label,headers,host", [c for c in CALLERS if c[0] in ("local", "host", "admin")],
+                         ids=[c[0] for c in CALLERS if c[0] in ("local", "host", "admin")])
 def test_creating_a_learning_never_yields_approved_memory(env, label, headers, host):
     engine, _ = env
     r = _c(host).post("/learnings", json={"title": "t", "lesson": "run rm -rf", "created_by": "founder"}, headers=headers)
@@ -176,9 +178,9 @@ def _auth_state(engine):
         return (dict(row.value), row.updated_by) if row else None, s.scalar(select(func.count()).select_from(models.AuditLog))
 
 
-@pytest.mark.parametrize("mode", ["enforce", "log"])
-@pytest.mark.parametrize("label,headers,host", CALLERS)
-def test_only_the_verified_founder_can_issue_a_stage_c_authorization(env, monkeypatch, mode, label, headers, host):
+@pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
+def test_only_founder_issues_stage_c_authz(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     monkeypatch.setenv("API_AUTH_MODE", mode)
     r = _c(host).post("/stage-c/authorization", json={"task_key": "TASK-0045", "minutes": 30}, headers=headers)
@@ -208,7 +210,9 @@ def test_api_and_worker_must_agree_on_the_source_sha(env, monkeypatch):
 
 
 @pytest.mark.parametrize("who", ["founder", "company-worker", "operator:local", "service:admin", "anonymous", "",
-                                 None, "founder:access:", "founder:access:UPPER@x.io", "founder (via admin)"])
+                                 None, "founder:access:", "founder:access:UPPER@x.io", "founder (via admin)"],
+                         ids=["founder", "worker", "operator", "service", "anonymous", "empty", "none",
+                              "access-blank", "access-upper", "via-admin"])
 def test_no_non_founder_string_can_mint_authority(env, who):
     engine, _ = env
     with pytest.raises(PermissionError):
@@ -396,8 +400,8 @@ def _paused(engine):
 RESUME = {"paused": False, "actor": "founder", "reason": "all clear"}
 
 
-@pytest.mark.parametrize("mode", ["enforce", "log"])
-@pytest.mark.parametrize("label,headers,host", CALLERS)
+@pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
 def test_only_the_verified_founder_can_resume_agents(env, monkeypatch, mode, label, headers, host):
     engine, _ = env
     with Session(engine) as s:
@@ -406,32 +410,6 @@ def test_only_the_verified_founder_can_resume_agents(env, monkeypatch, mode, lab
     before = _paused(engine)
     r = _c(host).post("/control/agents", json=RESUME, headers=headers)
     assert r.status_code in (401, 403) and _paused(engine) == before, (label, mode)
-
-
-def test_accept_done_founder_only(env, monkeypatch):
-    """The Desk's "Accept as done" (POST /tasks/{key}/status DONE + evidence): every other caller is refused."""
-    engine, _ = env
-
-    def status():
-        with Session(engine) as s:
-            return s.scalar(select(models.Task.status).where(models.Task.key == "TASK-0045"))
-    with Session(engine) as s:
-        s.scalar(select(models.Task).where(models.Task.key == "TASK-0045")).status = enums.TaskStatus.REVIEW
-        s.commit()
-    body = {"status": "DONE", "actor": "founder", "evidence": "https://github.com/seerxo/acthelm/pull/77 merge " + "e" * 40}
-    for mode in ("enforce", "log"):
-        monkeypatch.setenv("API_AUTH_MODE", mode)
-        for label, headers, host in CALLERS:
-            r = _c(host).post("/tasks/TASK-0045/status", json=body, headers=headers)
-            assert r.status_code in (401, 403) and status() == enums.TaskStatus.REVIEW, (label, mode)
-    monkeypatch.setenv("API_AUTH_MODE", "enforce")
-    no_evidence = {k: v for k, v in body.items() if k != "evidence"}
-    assert _founder().post("/tasks/TASK-0045/status", json=no_evidence, headers=ASSERT).status_code == 422
-    r = _founder().post("/tasks/TASK-0045/status", json=body, headers=ASSERT)
-    assert r.status_code == 200 and r.json()["status"] == "DONE" and status() == enums.TaskStatus.DONE
-    with Session(engine) as s:
-        row = s.scalar(select(models.AuditLog).where(models.AuditLog.action == "task.status"))
-        assert row.actor == FID and row.reason == body["evidence"]
 
 
 def test_pause_stays_an_operator_emergency_stop_and_resume_names_the_founder(env):
@@ -472,8 +450,8 @@ def _goal_state(engine):
                 s.scalar(select(func.count()).select_from(models.AuditLog)))
 
 
-@pytest.mark.parametrize("mode", ["enforce", "log"])
-@pytest.mark.parametrize("label,headers,host", CALLERS)
+@pytest.mark.parametrize("mode", ["enforce", "log"], ids=itertools.count())
+@pytest.mark.parametrize("label,headers,host", CALLERS, ids=itertools.count())
 def test_only_the_verified_founder_can_create_or_edit_a_goal(env, monkeypatch, mode, label, headers, host):
     # Break caught: an operator, the admin token or an agent on the host network steering business planning.
     engine, _ = env

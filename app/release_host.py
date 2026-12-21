@@ -195,7 +195,7 @@ def candidates(cfg: Config) -> list[tuple[int, Path]]:
                 if box.is_dir() else []:
             try:
                 seq = json.loads(_read_inbox(path)).get("sequence")
-            except (OSError, ValueError, AttributeError, rg.Refused):
+            except (OSError, ValueError, AttributeError, RecursionError, rg.Refused):
                 seq = None
             found.append((seq if isinstance(seq, int) and not isinstance(seq, bool) else 10**12, path))
     return sorted(found)
@@ -370,8 +370,7 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
     # What changes is computed from what RUNS (ledger last_sha), never from the manifest's word; after a rebase the
     # running commit comes from the other history (fetched into this clone by the cutover) and only the payload counts.
     running, scope = ledger.get("last_sha") or parent, rg.diff_scope(ledger)
-    tar = rg.release_archive(cfg.clone, sha)           # shipped bytes == hashed bytes, refused BEFORE pending
-    digest = rg.inputs_digest(tar)
+    digest = rg.verified_release(cfg.clone, sha)
     try:
         host_compose = hashlib.sha256(HOST_COMPOSE.read_bytes()).hexdigest()
     except OSError:
@@ -386,11 +385,10 @@ def host_facts(cfg: Config, manifest: dict, ledger: dict, docker=subprocess.run)
         record, _ = read_build_record(digest)
         wanted = record.get("images") if isinstance(record, dict) else None
     record, record_problem = read_build_record(digest)
-    generated = rg.generated_facts(cfg.clone, running, sha)   # the rebuild proof must match these, for every signer
     facts = {"repository": cfg.repository if on_branch else None, "branch": cfg.branch if on_branch else None,
              "sha": sha, "payload_digest": rg.payload_digest(rg.payload_listing(cfg.clone, sha)),
              "changed_paths": rg.git_changed_paths(cfg.clone, running, sha, scope), "ancestor_of_parent": descends,
-             "diff": rg.review_diff(cfg.clone, running, sha, ledger, generated), "generated": generated,
+             "diff": rg.git_release_diff(cfg.clone, running, sha, scope),
              "compose": {"host": host_compose, "parent": rg.git_blob_sha256(cfg.clone, running, "docker-compose.yml"),
                          "release": rg.git_blob_sha256(cfg.clone, sha, "docker-compose.yml")},
              "migration_heads": sorted(rg.alembic_heads(cfg.clone, sha)),
@@ -437,15 +435,13 @@ def build_release(cfg: Config, sha: str, directory: Path) -> None:
     """The staged transport's three files, from the host clone at exactly `sha` (same commands as the driver).
     The root-side driver comes from the installed bundle, never the candidate tree. Only the explicit founder
     `prepare --bootstrap` operation may execute staged code; applying a release always uses the installed bundle."""
-    try:
-        tar = rg.release_archive(cfg.clone, sha)      # checked in host_facts already; again here, after pending
+    try:                                              # checked in host_facts already; again here, after pending
+        with open(directory / "src.tgz", "wb") as out, gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as gz:
+            rg.verified_release(cfg.clone, sha, gz)   # streamed into the gzip: the tar is never held whole
+        listing = rg.payload_listing(cfg.clone, sha)
     except rg.Refused as error:
+        (directory / "src.tgz").unlink(missing_ok=True)   # a refused archive leaves nothing to ship
         raise RuntimeError(str(error)) from None      # after `pending`: APPLY_FAILED, never a silent reject
-    listing = rg.payload_listing(cfg.clone, sha)
-    buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-        gz.write(tar)
-    (directory / "src.tgz").write_bytes(buf.getvalue())
     (directory / "main.sha256").write_text(listing)
     try:
         driver = _bounded_read(BUNDLE.resolve(strict=True) / "scripts" / "deploy-company-os.sh", 64 << 20,
@@ -571,13 +567,9 @@ def _lock(path: Path, *, shared: bool = False):
 
 # --------------------------------------------------------------------------- prepare (pre-sign builds)
 
-def _recipe_changed(cfg: Config, running: str, sha: str) -> bool:
-    """The timer builds only when the RUN steps are the reviewed recipe production runs: Dockerfile and
-    requirements.txt byte-identical between the running release and the candidate (design §4.2)."""
-    for path in ("Dockerfile", "requirements.txt"):
-        if rg.git_blob_sha256(cfg.clone, running, path) != rg.git_blob_sha256(cfg.clone, sha, path):
-            return True
-    return False
+def _recipe_changed(cfg: Config, state: dict, sha: str) -> bool:
+    paths = rg.git_changed_paths(cfg.clone, state["last_sha"], sha, rg.diff_scope(state))
+    return rg.recipe_paths_changed(paths)
 
 
 def _bounds_line(output: str) -> dict | None:
@@ -599,8 +591,8 @@ def _bounds_line(output: str) -> dict | None:
 def prepare(cfg: Config, sha: str, *, founder: bool = False, retry: bool = False, bootstrap: bool = False,
             now: datetime | None = None, run=default_spawn, docker=subprocess.run) -> dict:
     """Build the four images for one commit's image inputs and write the one build record for them. The timer calls
-    this only for an unchanged recipe; `--retry` and `--bootstrap` are founder-only. Write-once per attempt: a
-    crashed `building` record is never continued by the timer, only moved aside by `--retry`."""
+    no longer prepares images automatically. All preparation requires the founder.
+    Build records remain write-once per attempt; recovery requires explicit `--retry`."""
     if (retry or bootstrap) and not founder:
         raise rg.Refused("--retry and --bootstrap are founder-only (run as root with --founder)")
     now = now or datetime.now(timezone.utc)
@@ -631,9 +623,6 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
         raise rg.Refused("a release is pending: the founder must reconcile it before prepare")
     if not state.get("last_sha"):
         raise rg.Refused("host is not bootstrapped: the founder must sign the production baseline first")
-    if not founder and _recipe_changed(cfg, state["last_sha"], sha):
-        raise rg.Refused("this commit changes Dockerfile or requirements.txt: only the founder may build it "
-                         "(`python3 -m app.release_host prepare --founder <sha>`)")
     try:
         _git(cfg, "fetch", "--no-tags", "--quiet", cfg.fetch_url,
              f"+refs/heads/{cfg.branch}:refs/remotes/origin/{cfg.branch}")
@@ -646,8 +635,10 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
     if parent and subprocess.run(["git", "-C", str(cfg.clone), "merge-base", "--is-ancestor", parent, sha],
                                  capture_output=True).returncode != 0:
         raise rg.Refused("the commit does not descend from the release currently applied: nothing is built")
-    tar = rg.release_archive(cfg.clone, sha)          # P2-5: the shipped bytes are refused before a build
-    digest = rg.inputs_digest(tar)
+    if not founder:
+        raise rg.Refused("only the founder may build images "
+                         "(`python3 -m app.release_host prepare --founder <sha>`)")
+    digest = rg.verified_release(cfg.clone, sha)
     path = _build_record_path(digest)
     attempt = 1
     if path.exists():
@@ -701,20 +692,13 @@ def _prepare_locked(cfg: Config, sha: str, *, founder: bool, retry: bool, bootst
 
 
 def _auto_prepare(cfg: Config, *, now: datetime, run, docker) -> None:
-    """Best-effort, silent: build origin/main before it is signed, but only for an unchanged recipe and only while
-    nothing is pending or queued. The timer never builds a recipe change and never rebuilds a recorded attempt."""
-    try:
-        state = rg.read_ledger(cfg.ledger)
-        if not state.get("last_sha") or state.get("pending"):
-            return
-        _git(cfg, "fetch", "--no-tags", "--quiet", cfg.fetch_url,
-             f"+refs/heads/{cfg.branch}:refs/remotes/origin/{cfg.branch}")
-        sha = _git(cfg, "rev-parse", f"refs/remotes/origin/{cfg.branch}^{{commit}}").strip()
-        if sha == rg.chain_parent(state) or _recipe_changed(cfg, state["last_sha"], sha):
-            return
-        _prepare_locked(cfg, sha, founder=False, retry=False, bootstrap=False, now=now, run=run, docker=docker)
-    except (rg.Refused, RetryLater, OSError, subprocess.SubprocessError, ValueError):
-        return
+    """Unattended image preparation is disabled.
+
+    Repository-controlled build inputs can execute code even when the
+    Dockerfile and dependency recipe files are unchanged.
+    New images require explicit founder preparation.
+    """
+    return
 
 
 # --------------------------------------------------------------------------- retention
@@ -780,8 +764,8 @@ def gc_anchors(cfg: Config, ledger: dict, *, now: datetime, docker=subprocess.ru
 def step(cfg: Config, *, now: datetime | None = None, run=default_run, observe=observe_production,
          docker=subprocess.run, spawn=default_spawn) -> dict:
     """Apply at most one release. Returns {"outcome": ...}. A refused manifest is moved to `rejected` with its
-    reason, so it is never retried; an apply failure leaves it in place and the ledger pending. When idle, prepare
-    origin/main (an unchanged recipe only) and drop unkept anchors. Holds the install lock shared and the build lock
+    reason, so it is never retried; an apply failure leaves it in place and the ledger pending. When idle, drop unkept anchors without preparing images.
+    New image preparation requires the founder. Holds the install lock shared and the build lock
     exclusive for the whole step: prepare, GC and apply never overlap."""
     now = now or datetime.now(timezone.utc)
     try:
@@ -818,6 +802,18 @@ def _step(cfg: Config, *, now: datetime, run, observe, docker, spawn) -> dict:
         _auto_prepare(cfg, now=now, run=spawn, docker=docker)
         gc_anchors(cfg, rg.read_ledger(cfg.ledger), now=now, docker=docker)
         return {"outcome": "IDLE"}
+    try:
+        policy = rg.load_policy(
+            cfg.policy.read_bytes(),
+            cfg.policy_sig.read_text(),
+            founder_key,
+            min_version=rg.read_ledger(cfg.ledger).get("min_policy_version", 1),
+        )
+    except OSError:
+        return {"outcome": "RETRY_LATER", "reason": "release policy unreadable"}
+    except (ValueError, RecursionError) as error:
+        return {"outcome": "BLOCKED", "reason": str(error)}
+
     _, path = queue[0]
     sig_path = path.with_suffix(".sig")
     raw = None
@@ -827,10 +823,11 @@ def _step(cfg: Config, *, now: datetime, run, observe, docker, spawn) -> dict:
             signature = _read_inbox(sig_path).decode()
         except OSError as error:                          # missing or unreadable entry: the entry is invalid
             raise rg.Refused(f"manifest or signature unreadable: {type(error).__name__}") from None
-        manifest = json.loads(raw)
-        if not isinstance(manifest, dict):
-            raise rg.Refused("manifest is not an object")
         ledger = rg.read_ledger(cfg.ledger)
+        manifest = rg.admit_manifest(
+            raw, signature, policy=policy,
+            founder_key=founder_key, state=ledger, now=now,
+        )
         facts = host_facts(cfg, manifest, ledger, docker)
         ack_compose = deploy_acknowledgements(manifest, facts)
         try:
@@ -958,11 +955,12 @@ def rebase_provenance(cfg: Config, old: Config):
         old_in_new = subprocess.run(["git", "-C", str(cfg.clone), "cat-file", "-e", f"{old_sha}^{{commit}}"],
                                     capture_output=True).returncode == 0
         try:
-            old_payload = rg.payload_digest(rg.payload_listing(old.clone, old_sha))
+            old_payloads = [rg.payload_digest(rg.payload_listing(old.clone, old_sha, paths))
+                            for paths in (rg.DEPLOY_PATHS, rg.PREVIOUS_DEPLOY_PATHS)]
         except subprocess.CalledProcessError:
-            old_payload = None
+            old_payloads = [None]
         return {"old_repository": old.repository, "base_on_branch": on_branch, "old_in_new": old_in_new,
-                "old_payload_digest": old_payload}
+                "old_payload_digest": old_payloads[0], "old_payload_digests": old_payloads}
     return facts
 
 

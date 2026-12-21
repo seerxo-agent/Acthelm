@@ -13,7 +13,6 @@ reason. Attempts per commit are bounded (MAX_ATTEMPTS); a commit that was checke
 retried, so a model call is never repeated for the same content. The host verifier re-checks everything.
 """
 import fcntl
-import hashlib
 import http.client
 import json
 import socket
@@ -30,9 +29,8 @@ from app import release_gateway as rg
 MAX_ATTEMPTS = 3                     # per candidate commit, for infrastructure failures only
 IDENTITY_MAX_AGE = timedelta(minutes=15)
 MANIFEST_LIFETIME = timedelta(hours=2)
-REVIEW_TIMEOUT_S = 900
+REVIEW_TIMEOUT_S = rg.REVIEW_TIMEOUT_S
 MAX_BUILD_RECORD = 1 << 20           # a build record is a few KiB; the gateway reads nothing bigger
-DESK_BUILD_UNAVAILABLE = 75          # EX_TEMPFAIL from scripts/release-gateway-desk-build: retried, bounded
 
 
 class Config:
@@ -43,10 +41,8 @@ class Config:
                 "ledger", "state", "outbox", "founder_queue", "review_signer_socket", "checks_command",
                 "identity_report"}
         # `builds` is optional: by default it is the root-written build-record directory next to the ledger's.
-        # `desk_build_command` is optional: without it no candidate that changes desk/ or app/static is prepared.
-        optional = {"builds", "desk_build_command"}
-        if not isinstance(raw, dict) or not need <= set(raw) or set(raw) - need - optional:
-            raise rg.Refused(f"gateway config must have exactly {sorted(need)} and optionally {sorted(optional)}")
+        if not isinstance(raw, dict) or not need <= set(raw) or set(raw) - need - {"builds"}:
+            raise rg.Refused(f"gateway config must have exactly {sorted(need)} and optionally 'builds'")
         self.__dict__.update(raw)
         for key in ("clone", "policy", "policy_sig", "founder_key", "gateway_key", "ledger", "state", "outbox",
                     "founder_queue", "identity_report"):
@@ -54,11 +50,6 @@ class Config:
         self.builds = Path(raw["builds"]) if "builds" in raw else Path(raw["ledger"]).parent.parent / "builds"
         if not isinstance(self.checks_command, list) or not all(isinstance(a, str) and a for a in self.checks_command):
             raise rg.Refused("checks_command must be a non-empty argv list")
-        self.desk_build_command = raw.get("desk_build_command")
-        if self.desk_build_command is not None and not (
-                isinstance(self.desk_build_command, list) and self.desk_build_command
-                and all(isinstance(a, str) and a for a in self.desk_build_command)):
-            raise rg.Refused("desk_build_command must be a non-empty argv list")
 
 
 def _git(cfg: Config, *args: str) -> str:
@@ -67,9 +58,31 @@ def _git(cfg: Config, *args: str) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def _fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _durable_mkdir(path: Path) -> None:
+    """Persist the directory hierarchy, including interrupted creations."""
+    if path.parent != path:
+        _durable_mkdir(path.parent)
+
+    if not path.is_dir():
+        path.mkdir(exist_ok=True)
+
+    _fsync_directory(path)
+
+    if path.parent != path:
+        _fsync_directory(path.parent)
+
+
 def _write_json(path: Path, obj) -> None:
     """Durable: the file and its directory are fsynced, so a counted attempt or a decision survives a crash."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _durable_mkdir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}")
     with open(tmp, "w") as f:
         f.write(json.dumps(obj, sort_keys=True, indent=1))
@@ -92,8 +105,100 @@ def _read_state(path: Path) -> dict:
     except (OSError, ValueError):
         raise rg.Refused("gateway state is unreadable; the founder must restore it") from None
     if not isinstance(state, dict) or not all(isinstance(state.get(k, {}), dict)
-                                              for k in ("attempts", "done", "rejected_on")):
+                                              for k in ("attempts", "done", "rejected_on", "signer_not_ready")):
         raise rg.Refused("gateway state is malformed; the founder must restore it")
+    version = state.get("state_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise rg.Refused("unsupported gateway state version")
+
+    attempts = state.get("attempts", {})
+    done = state.get("done", {})
+    rejected = state.get("rejected_on", {})
+
+    if any(
+        type(value) is not int or value < 0
+        for mapping in (attempts, rejected)
+        for value in mapping.values()
+    ):
+        raise rg.Refused("malformed gateway counters")
+
+    if version == 1 and any(
+        count > 0 and sha not in done
+        for sha, count in attempts.items()
+    ):
+        raise rg.Refused(
+            "legacy state has unresolved attempts; "
+            "founder reconciliation required"
+        )
+
+    if "in_flight" in state:
+        pending = state["in_flight"]
+        if (
+            not isinstance(pending, dict)
+            or set(pending) != {"sha", "parent", "nonce"}
+            or not all(
+                isinstance(pending[k], str)
+                and len(pending[k]) == size
+                and all(c in "0123456789abcdef" for c in pending[k])
+                for k, size in (
+                    ("sha", 40),
+                    ("parent", 40),
+                    ("nonce", 32),
+                )
+            )
+            or pending["sha"] in state.get("done", {})
+        ):
+            raise rg.Refused(
+                "gateway in-flight review state is malformed; "
+                "the founder must restore it"
+            )
+    publications = [
+        sha for sha, outcome in done.items()
+        if outcome == "PUBLICATION_PENDING"
+    ]
+    publication = state.get("publication")
+
+    if publications or "publication" in state:
+        fields = {
+            "sha", "parent_sha", "sequence", "name",
+            "kind", "payload_sha256", "signature_sha256",
+        }
+
+        def valid_hex(value, size):
+            return (
+                isinstance(value, str)
+                and len(value) == size
+                and all(c in "0123456789abcdef" for c in value)
+            )
+
+        if (
+            not isinstance(publication, dict)
+            or set(publication) != fields
+            or publications != [publication["sha"]]
+            or "in_flight" in state
+            or not valid_hex(publication["sha"], 40)
+            or not valid_hex(publication["parent_sha"], 40)
+            or type(publication["sequence"]) is not int
+            or publication["sequence"] <= 0
+            or publication["name"] != (
+                f"{publication['sequence']:06d}-{publication['sha']}"
+            )
+            or publication["kind"] not in ("founder", "gateway")
+            or not valid_hex(publication["payload_sha256"], 64)
+            or (
+                publication["kind"] == "gateway"
+                and not valid_hex(publication["signature_sha256"], 64)
+            )
+            or (
+                publication["kind"] == "founder"
+                and publication["signature_sha256"] is not None
+            )
+        ):
+            raise rg.Refused(
+                "publication metadata is malformed; "
+                "founder reconciliation required"
+            )
+
     return state
 
 
@@ -165,52 +270,17 @@ def default_checks(cfg: Config, sha: str) -> dict:
         return {"passed": r.returncode == 0, "summary": f"exit {r.returncode}"}
 
 
-def default_desk_build(cfg: Config, sha: str) -> dict:
-    """Rebuild app/static from desk/ alone at `sha`, with the founder-installed offline build command (pinned node,
-    `npm ci --offline` from the lockfile, `npm run build`; docs/security/DESK_BUNDLE_RELEASE.md). The input holds
-    only desk/ read from git objects plus an empty app/static, so the build cannot copy the committed bundle. Returns
-    {"passed", "summary", "files": {path: sha256}}; the caller compares the files with the payload."""
-    import tempfile
-    with tempfile.TemporaryDirectory(prefix="gateway-desk-") as d:
-        root = Path(d)
-        for path, mode, data in rg.tree_blobs(cfg.clone, sha, rg.DESK_DIR):
-            target = root / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-            target.chmod(0o755 if mode == "100755" else 0o644)
-        (root / rg.GENERATED_DIR).mkdir(parents=True)
-        try:
-            r = subprocess.run([*cfg.desk_build_command, d], capture_output=True, text=True, timeout=1800)
-        except subprocess.TimeoutExpired:
-            return {"passed": False, "summary": "desk build timed out"}
-        if r.returncode == DESK_BUILD_UNAVAILABLE:   # the wrapper's own prerequisites (image, cache): infrastructure
-            raise RuntimeError("desk build toolchain unavailable")
-        if r.returncode != 0:
-            return {"passed": False, "summary": f"desk build exit {r.returncode}"}
-        return {"passed": True, "summary": "exit 0", "files": built_files(root)}
-
-
-def built_files(root: Path) -> dict:
-    """{path: sha256} of what the build wrote under app/static; anything but a regular file is refused."""
-    files = {}
-    for dirpath, dirnames, names in os.walk(root / rg.GENERATED_DIR):
-        for name in dirnames + names:
-            path = Path(dirpath) / name
-            info = path.lstat()
-            if stat.S_ISDIR(info.st_mode):
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                raise rg.Refused(f"the desk build wrote a non-regular file: {path.relative_to(root)}")
-            files[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return files
-
-
 class ReviewNotAsked(RuntimeError):
     """The signer certainly did not ask the reviewer model (no socket, refused connection, or it declined the request
     before review: 400/403/409/503). Only this is retried as infrastructure; any other failure is an unknown outcome."""
 
 
 NOT_ASKED_STATUSES = {400, 403, 409, 503}
+
+
+class SignerNotReady(ReviewNotAsked):
+    """The signer's one startup refusal (rg.SIGNER_NOT_READY): its new nonce store still waits out requests a previous
+    signer may have accepted. Not counted as an attempt, for at most rg.SIGNER_NOT_READY_MAX_S per commit (_tick)."""
 
 
 class _UnixConnection(http.client.HTTPConnection):
@@ -242,6 +312,15 @@ def default_review(cfg: Config, packet: dict) -> dict:
         data = resp.read()
     finally:
         conn.close()
+    if resp.status == 503:
+        try:
+            answer = json.loads(data)
+        except ValueError:
+            answer = None
+        wait = answer.get("retry_after_s") if isinstance(answer, dict) else None
+        if (answer.get("reason") if isinstance(answer, dict) else None) == rg.SIGNER_NOT_READY \
+                and type(wait) is int and 0 < wait <= rg.SIGNER_NOT_READY_MAX_S + 1:
+            raise SignerNotReady(f"review signer is not ready for {wait}s: its nonce store is new")
     if resp.status in NOT_ASKED_STATUSES:
         raise ReviewNotAsked(f"review signer declined before review: HTTP {resp.status}")
     if resp.status != 200:
@@ -249,25 +328,23 @@ def default_review(cfg: Config, packet: dict) -> dict:
     return json.loads(data)
 
 
-def tick(cfg: Config, *, now: datetime | None = None, clock=None, checks=None, review=None, fetch=True,
-         desk_build=None) -> dict:
+def tick(cfg: Config, *, now: datetime | None = None, clock=None, checks=None, review=None, fetch=True) -> dict:
     """One gateway step under an exclusive lock (two overlapping ticks would lose each other's decisions).
     Returns {"outcome": ..., ...}; every outcome is also kept in the gateway state file."""
     cfg.state.parent.mkdir(parents=True, exist_ok=True)
     with open(cfg.state.with_name(cfg.state.name + ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            return _tick(cfg, now=now, clock=clock, checks=checks, review=review, fetch=fetch, desk_build=desk_build)
+            return _tick(cfg, now=now, clock=clock, checks=checks, review=review, fetch=fetch)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def _tick(cfg: Config, *, now, clock, checks, review, fetch, desk_build) -> dict:
+def _tick(cfg: Config, *, now, clock, checks, review, fetch) -> dict:
     clock = clock or (lambda: datetime.now(timezone.utc))
     now = now or clock()
     checks = checks or (lambda sha: default_checks(cfg, sha))
     review = review or (lambda packet: default_review(cfg, packet))
-    desk_build = desk_build or (lambda sha: default_desk_build(cfg, sha))
     founder_key = cfg.founder_key.read_text().strip()
     ledger = rg.read_ledger(cfg.ledger)
     policy = rg.load_policy(cfg.policy.read_bytes(), cfg.policy_sig.read_text(), founder_key,
@@ -275,11 +352,40 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, desk_build) -> dict
     if (cfg.repository, cfg.branch) != (policy["repository"], policy["branch"]):
         raise rg.Refused("gateway config and policy name different repositories or branches")
     state = _read_state(cfg.state)
+    if state.get("state_version") != 2:
+        state = {**state, "state_version": 2}
+        _write_json(cfg.state, state)
+
+    # An interrupted review may already have reached the model.
+    # Recover before selecting another candidate.
+    pending = state.get("in_flight")
+    if pending is not None:
+        base = pending["parent"]
+        state = {
+            **state,
+            "rejected_on": {
+                **state.get("rejected_on", {}),
+                base: state.get("rejected_on", {}).get(base, 0) + 1,
+            },
+        }
+        return _decide(
+            cfg, state, pending["sha"], "REVIEW_UNKNOWN",
+            "interrupted review; founder reconciliation required",
+            now,
+        )
 
     def record(outcome: str, **extra) -> dict:
         entry = {"outcome": outcome, "at": now.isoformat(), **extra}
         _write_json(cfg.state, {**state, "last": entry})
         return entry
+
+    # Publication may have completed before the process stopped.
+    # Never infer success or retry the model from an ambiguous state.
+    if "PUBLICATION_PENDING" in state.get("done", {}).values():
+        return record(
+            "WAITING",
+            reason="release publication requires founder reconciliation",
+        )
 
     if ledger.get("pending"):
         return record("WAITING", reason="host has an unreconciled pending release")
@@ -307,19 +413,13 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, desk_build) -> dict
     scope = rg.diff_scope(ledger)               # the host computes the same: from what runs, payload-only after a rebase
     try:
         paths = rg.git_changed_paths(cfg.clone, running, sha, scope)
-        generated = rg.generated_facts(cfg.clone, running, sha)
-        diff = rg.review_diff(cfg.clone, running, sha, ledger, generated)
+        diff = rg.git_release_diff(cfg.clone, running, sha, scope)
         digest = rg.payload_digest(rg.payload_listing(cfg.clone, sha))
         nonregular = rg.git_nonregular_paths(cfg.clone, running, sha, scope)
     except subprocess.CalledProcessError:      # e.g. a submodule entry: counted, bounded, never silent
         return _infra(cfg, state, sha, attempts, "could not compute the release content", now)
-    except rg.Refused as refused:              # a symlink or odd path under desk/ or app/static
-        return _decide(cfg, state, sha, "REFUSED", str(refused), now)
-    if generated["required"] and not cfg.desk_build_command:
-        return record("WAITING", sha=sha, reason="desk/ or app/static changed and no desk_build_command is "
-                                                 "configured: the founder must install the offline desk build")
     try:
-        tar = rg.release_archive(cfg.clone, sha)  # never sign bytes that would ship differently from those reviewed
+        inputs = rg.verified_release(cfg.clone, sha)  # never sign bytes that would ship differently from those reviewed
     except rg.Refused as refused:
         return _decide(cfg, state, sha, "REFUSED", str(refused), now)
     except subprocess.CalledProcessError:
@@ -335,10 +435,6 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, desk_build) -> dict
     # §4.1: what may run is decided by the image inputs, BEFORE any check or model call. A gateway release may only
     # reuse the running bound set when nothing it builds from changed; anything else needs the host's pre-sign build
     # record. Without usable images the tick waits: the attempt is not counted and the reviewer is not asked.
-    try:
-        inputs = rg.inputs_digest(tar)
-    except rg.Refused as refused:
-        return _decide(cfg, state, sha, "REFUSED", str(refused), now)
     gateway_ok = (risk == "low" and not migration and policy["auto_release"] and not reviewer_already_rejected
                   and not ledger.get("chain_base") and rg.images_ok(ledger.get("bound_images"))
                   and inputs == ledger.get("bound_inputs"))
@@ -348,6 +444,15 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, desk_build) -> dict
         images, wait = release_images(cfg, ledger, inputs)
         if images is None:
             return record("WAITING", sha=sha, reason=wait)
+
+    # Preflight, before any attempt, check or reviewer call: the exact packet the signer would send must be a valid
+    # packet and fit company-reasoner's request limit for the signer's own provider and timeout. If it does not, no
+    # retry can make it fit: decided once, never a reviewer rejection.
+    nonce = secrets.token_hex(16)
+    packet = rg.review_packet(cfg.repository, running, sha, diff, nonce, payload_digest=digest)   # base: what runs
+    if not rg.valid_packet(packet) or not rg.reasoner_request_fits(packet, rg.REVIEW_PROVIDER, rg.REVIEW_TIMEOUT_S):
+        return _decide(cfg, state, sha, "REFUSED", "the review request for this release exceeds the reviewer's "
+                       "request limit or is not a valid review packet", now)
 
     # The attempt is recorded durably BEFORE the checks and the reviewer run: whatever fails afterwards (the
     # founder-queue or outbox write, signing, a crash) has already been counted, so the model is asked at most
@@ -361,26 +466,38 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, desk_build) -> dict
     passed = isinstance(result, dict) and result.get("passed") is True
     if not passed:
         return _decide(cfg, state, sha, "CHECKS_FAILED", str((result or {}).get("summary", ""))[:200], now)
-    desk_proof = None
-    if generated["required"]:                   # before the reviewer: never spend a review on a bundle that differs
-        try:
-            built = desk_build(sha)
-        except rg.Refused as refused:
-            return _decide(cfg, state, sha, "DESK_BUILD_MISMATCH", str(refused), now)
-        except Exception as error:   # a missing tool or runner: infrastructure, bounded, never a pass
-            return _infra(cfg, state, sha, attempts, f"desk build runner failed: {type(error).__name__}", now)
-        if not isinstance(built, dict) or built.get("passed") is not True:
-            return _decide(cfg, state, sha, "CHECKS_FAILED", str((built or {}).get("summary", ""))[:200], now)
-        if built.get("files") != generated["files"]:
-            return _decide(cfg, state, sha, "DESK_BUILD_MISMATCH",
-                           "app/static differs from the rebuild of desk/ at this commit", now)
-        desk_proof = {"runner": "gateway", "sha": sha, "desk_tree": generated["desk_tree"],
-                      "files": built["files"], "passed": True}
-    nonce = secrets.token_hex(16)
-    packet = rg.review_packet(cfg.repository, running, sha, diff, nonce)   # the diff's own base: what runs
+    # Persist the review boundary before contacting the signer.
+    state = {
+        **state,
+        "in_flight": {
+            "sha": sha,
+            "parent": parent,
+            "nonce": nonce,
+        },
+    }
+    _write_json(cfg.state, state)
     try:
         answer = review(packet)
+    except SignerNotReady as error:
+        state = dict(state)
+        state.pop("in_flight", None)
+        # The signer refused before its nonce store could accept anything, so the reviewer was not asked. Uncounted
+        # only while this commit's first such refusal is at most the signer's whole window ago (bounded, never
+        # extended by later refusals); past it, and for any other refusal, the attempt counts as usual.
+        at = clock()
+        first = state.get("signer_not_ready", {}).get(sha, at.isoformat())
+        try:
+            waited = (at - datetime.fromisoformat(first)).total_seconds()
+        except (TypeError, ValueError):
+            waited = None
+        if waited is None or not 0 <= waited <= rg.SIGNER_NOT_READY_MAX_S:
+            return _infra(cfg, state, sha, attempts, f"reviewer not asked: {error}", now)
+        state = {**state, "attempts": {**state.get("attempts", {}), sha: attempts},
+                 "signer_not_ready": {**state.get("signer_not_ready", {}), sha: first}}
+        return record("WAITING", sha=sha, reason=f"reviewer not asked: {error}")
     except ReviewNotAsked as error:
+        state = dict(state)
+        state.pop("in_flight", None)
         return _infra(cfg, state, sha, attempts, f"reviewer not asked: {error}", now)
     except Exception as error:   # the model may have answered: never buy a fresh roll, count it as a rejection
         answer = None
@@ -393,8 +510,6 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, desk_build) -> dict
     now = clock()   # the review may take many minutes: freshness and the manifest's lifetime start now
     evidence = {"trusted_checks": {"runner": "gateway", "sha": sha, "payload_digest": digest, "passed": True},
                 "review": {"nonce": nonce, "attestation": answer["attestation"], "signature": answer.get("signature")}}
-    if desk_proof:
-        evidence["desk_build"] = desk_proof
     try:
         rg.verify_review(evidence["review"], packet, policy, now)
     except rg.Refused as refused:
@@ -408,26 +523,80 @@ def _tick(cfg: Config, *, now, clock, checks, review, fetch, desk_build) -> dict
             "migration_to": ""}
     if risk != "low" or migration or not policy["auto_release"] or reviewer_already_rejected or ledger.get("chain_base"):
         draft = {**base, "approver": "founder", "evidence": evidence}
-        _write_json(cfg.founder_queue / f"{base['sequence']:06d}-{sha}.json", draft)
         why = ("the first release after a rebase" if ledger.get("chain_base") else
                "automatic release is off" if not policy["auto_release"] else
                "the reviewer rejected an earlier candidate on this release base" if reviewer_already_rejected
                else "high-risk change")
-        return _decide(cfg, state, sha, "FOUNDER_REQUIRED", why, now, queued=True)
+        publication = _publication_metadata(
+            base, "founder", rg.canonical(draft)
+        )
+        _decide(
+            cfg, {**state, "publication": publication},
+            sha, "PUBLICATION_PENDING",
+            "founder draft publication pending; reconciliation required",
+            now,
+        )
+        _write_json(
+            cfg.founder_queue / f"{base['sequence']:06d}-{sha}.json",
+            draft,
+        )
+        return _decide(
+            cfg, _read_state(cfg.state), sha,
+            "FOUNDER_REQUIRED", why, now, queued=True,
+        )
     manifest = {**base, "approver": "gateway", "evidence": evidence}
     try:
-        rg.gateway_approve(manifest, policy, now=now, diff=diff, generated=generated)
+        rg.gateway_approve(manifest, policy, now=now, diff=diff)
     except rg.Refused as refused:
         return _decide(cfg, state, sha, "REFUSED", str(refused), now)
     raw = rg.canonical(manifest)
     signature = rg.sign(raw, cfg.gateway_key, rg.NS_RELEASE)
     name = f"{base['sequence']:06d}-{sha}"
-    cfg.outbox.mkdir(parents=True, exist_ok=True)
-    (cfg.outbox / f".{name}.sig").write_text(signature)
-    (cfg.outbox / f".{name}.json").write_bytes(raw)
-    os.replace(cfg.outbox / f".{name}.sig", cfg.outbox / f"{name}.sig")
-    os.replace(cfg.outbox / f".{name}.json", cfg.outbox / f"{name}.json")   # the host picks up .json last
-    return _decide(cfg, state, sha, "SIGNED", name, now)
+    _durable_mkdir(cfg.outbox)
+    sig_tmp = cfg.outbox / f".{name}.sig"
+    json_tmp = cfg.outbox / f".{name}.json"
+
+    for path, data in (
+        (sig_tmp, signature.encode()),
+        (json_tmp, raw),
+    ):
+        with open(path, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+
+    # Finalize the review before exposing any release manifest.
+    # Publication failure requires founder intervention, not another review.
+    publication = _publication_metadata(
+        base, "gateway", raw, signature.encode()
+    )
+    _decide(
+        cfg, {**state, "publication": publication},
+        sha, "PUBLICATION_PENDING",
+        name, now,
+    )
+
+    os.replace(sig_tmp, cfg.outbox / f"{name}.sig")
+
+    # Persist the signature directory entry before exposing
+    # the manifest that the host consumes.
+    dfd = os.open(cfg.outbox, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+    os.replace(json_tmp, cfg.outbox / f"{name}.json")
+
+    dfd = os.open(cfg.outbox, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+    return _decide(
+        cfg, _read_state(cfg.state), sha, "SIGNED", name, now
+    )
 
 
 def production_identity(cfg: Config, last_sha: str, now: datetime) -> str | None:
@@ -447,10 +616,37 @@ def production_identity(cfg: Config, last_sha: str, now: datetime) -> str | None
     return None
 
 
+def _publication_metadata(base, kind, payload, signature=None):
+    import hashlib
+
+    return {
+        "sha": base["sha"],
+        "parent_sha": base["parent_sha"],
+        "sequence": base["sequence"],
+        "name": f"{base['sequence']:06d}-{base['sha']}",
+        "kind": kind,
+        "payload_sha256": hashlib.sha256(payload).hexdigest(),
+        "signature_sha256": (
+            hashlib.sha256(signature).hexdigest()
+            if signature is not None else None
+        ),
+    }
+
+
 def _decide(cfg, state, sha, outcome, detail, now, **extra) -> dict:
     """A final decision for this commit: recorded, never re-run (no repeated checks or model calls)."""
     entry = {"outcome": outcome, "sha": sha, "detail": detail, "at": now.isoformat(), **extra}
-    _write_json(cfg.state, {**state, "last": entry, "done": {**state.get("done", {}), sha: outcome}})
+    final_state = {
+        **state,
+        "last": entry,
+        "done": {**state.get("done", {}), sha: outcome},
+    }
+    final_state.pop("in_flight", None)
+
+    if outcome in ("SIGNED", "FOUNDER_REQUIRED"):
+        final_state.pop("publication", None)
+
+    _write_json(cfg.state, final_state)
     return entry
 
 
