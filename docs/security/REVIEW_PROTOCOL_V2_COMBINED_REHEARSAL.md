@@ -17,8 +17,10 @@ earlier signer images, and none of them is evidence for this release.
 | Tested tree | `0aac12041532df2b0a92541c55c150099906ee00` |
 | Native signer image (linux/amd64) | `sha256:90c9ea0245dd517d3d0633cf2c24fdf4f01d8fb286af615a021b0308f52a952d` |
 
-This release candidate is one evidence-only commit on top of the tested commit. That commit changes only files under
-`docs/`. The candidate can be checked by running `git diff --name-only 9a7da41ce03db4f8678b54158eb2200b5579cde6 <candidate>`, which lists only `docs/`
+This release candidate is two evidence-only commits on top of the tested commit. They change only files under
+`docs/`. The second reruns the activation drill with its reader result labelled as the reader reports it
+(`V1_LEGACY_UNSEALED`), and states in `REVIEW_PROTOCOL_V2_TRANSITION.md` how the release depends on the installed V1
+code. The candidate can be checked by running `git diff --name-only 9a7da41ce03db4f8678b54158eb2200b5579cde6 <candidate>`, which lists only `docs/`
 paths. Every check below therefore applies to the release code exactly as it is.
 
 Since the earlier candidate f773309, the tested commit changes the signer as follows:
@@ -197,7 +199,7 @@ founder, reviewer, gateway and audit keys:
 
 It then checks the activated signer and the offline reader against the resulting log. `ACTIVATION_DRILL.sha256`
 binds `PREPARED.sha256` (the drill, the expired test certificate and the fixture pack) and the log. Log SHA256:
-`2db1b812d97e8c6ff612e4fad7ac72af3d09bdb578902764a129301453cde1ba`.
+`28f98edca6301ffe3e285260c065674d6dc197a06503664f030fdb399aa7f099`.
 
 ```text
 RELEASE HOST FIXTURE (APPLIED, BUNDLES INSTALLED, FENCED): PASS
@@ -211,7 +213,7 @@ HISTORICAL AUDIT BOUNDARY: CAPTURED
 REAL ACTIVATION WRAPPER WITH REAL PREFLIGHT AND LEGACY FENCE: PASS
 NEW SIGNER RUNNING, OLD RETAINED STOPPED, FENCE, LEDGER AND V1 LOG UNCHANGED: PASS
 NEW NONCE STORE FENCE OBSERVED, THEN SIGNED APPROVE AND REJECT VERIFIED: PASS
-V1 BOUNDARY CAPTURED; READER: V1 REDACTED PREFIX + V2 SEALED ANSWER, FOUNDER AND OPERATOR: PASS
+V1 BOUNDARY CAPTURED; READER: V1 PREFIX LABELLED V1_LEGACY_UNSEALED (PLAINTEXT AS V1 WROTE IT) + V2 SEALED ANSWER, FOUNDER AND OPERATOR: PASS
 SIGNER CONTAINER RESTART KEEPS DURABLE STATE: PASS
 ACTIVATION DRILL: PASS
 ```

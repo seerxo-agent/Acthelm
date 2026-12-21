@@ -293,7 +293,7 @@ for who in ("audit", "operator"):
     printed = [json.loads(chunk) for chunk in r.stdout.replace("}\n{", "}\x00{").split("\x00")]
     assert [p.get("audit_format") for p in printed[:2]] == ["V1_LEGACY_UNSEALED"] * 2
     assert printed[3]["answer"]["findings"][0]["claim"] == "drill claim"
-print("V1 BOUNDARY CAPTURED; READER: V1 REDACTED PREFIX + V2 SEALED ANSWER, FOUNDER AND OPERATOR: PASS", flush=True)
+print("V1 BOUNDARY CAPTURED; READER: V1 PREFIX LABELLED V1_LEGACY_UNSEALED (PLAINTEXT AS V1 WROTE IT) + V2 SEALED ANSWER, FOUNDER AND OPERATOR: PASS", flush=True)
 
 # ---- restart persistence of the running container (no state lost; nonce store reused, no new fence) ----------
 run("docker", "restart", "company-review-signer", stdout=subprocess.DEVNULL)

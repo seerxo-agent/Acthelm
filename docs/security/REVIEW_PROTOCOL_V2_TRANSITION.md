@@ -24,12 +24,31 @@ The signed live policy remains authoritative.
 
 The reviewer identity is unchanged on this deployment: the
 policy enrolls codex. The source at d8342f76 still names
-claude and claude-reviewer; this release makes it match. The
+claude and claude-reviewer, while the installed signer signs
+as codex; this release makes the source match. The
 activation preflight proves, before the old signer is
 stopped, that the new signer's key is the one the signed
 policy enrolls for the identity it signs as.
 Do not rotate or replace its enrolled key merely to upgrade
 the protocol.
+
+How this release depends on the installed V1 code:
+
+- It is reviewed by the installed V1 gateway and signer,
+  not by anything in this diff. That binding review is the
+  compatibility test: unless it returns a valid, signed V1
+  approval that the installed verifier accepts, nothing is
+  applied, and the production state stays as it is.
+- It is applied by the installed V1 host. This release
+  does not change the host's code: `app/release_host.py`
+  and `scripts/install-release-bundle.py` are identical at
+  d8342f76 and here (`git diff d8342f76 <candidate> --
+  app/release_host.py scripts/install-release-bundle.py` is
+  empty).
+- The apply installs the V2 code, but no review runs until
+  the founder-controlled cutover below has activated the V2
+  signer and removed the release fence. Mixed V1/V2
+  combinations refuse (Compatibility contract).
 
 ## Compatibility contract
 
