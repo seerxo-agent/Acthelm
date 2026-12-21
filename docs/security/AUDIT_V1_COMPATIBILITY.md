@@ -67,8 +67,11 @@ from the statement being verified.
 Without boundary authentication, the reader accepts
 only V2 records.
 
-Historical records are labelled V1_LEGACY_REDACTED.
-They have no recoverable sealed answer.
+Historical records are labelled V1_LEGACY_UNSEALED.
+Their findings are shown in plaintext, exactly as the V1
+signer wrote them (size-capped, never redacted), so treat
+them as possibly sensitive. They have no recoverable
+sealed answer.
 
 ## Interrupted activation
 

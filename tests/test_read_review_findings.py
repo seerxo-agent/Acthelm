@@ -212,7 +212,7 @@ def test_authenticated_legacy_history(
     assert result.err == ""
     assert entry["verdict"] == verdict
     assert entry["answer"] is None
-    assert entry["audit_format"] == "V1_LEGACY_REDACTED"
+    assert entry["audit_format"] == "V1_LEGACY_UNSEALED"
     assert log.read_bytes() == data
 
 
@@ -249,7 +249,7 @@ def test_mixed_v1_v2_history(reader, tmp_path, capsys):
     result = capsys.readouterr()
 
     assert result.err == ""
-    assert "V1_LEGACY_REDACTED" in result.out
+    assert "V1_LEGACY_UNSEALED" in result.out
     assert '"verdict": "APPROVE"' in result.out
 
 

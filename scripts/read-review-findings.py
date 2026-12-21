@@ -235,7 +235,7 @@ def main(log: str, key: str, *, trusted_boundary=None) -> int:
             if offset <= prefix_size:
                 entry = audit_boundary.validate_v1(entry)
                 entry["answer"] = None
-                entry["audit_format"] = "V1_LEGACY_REDACTED"
+                entry["audit_format"] = "V1_LEGACY_UNSEALED"
                 print(json.dumps(entry, indent=2, sort_keys=True))
                 continue
 

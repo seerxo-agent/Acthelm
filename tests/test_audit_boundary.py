@@ -464,7 +464,7 @@ def test_signed_transition_cli(tmp_path, fault):
 
     if fault is None:
         assert result.returncode == 0, result.stderr
-        assert "V1_LEGACY_REDACTED" in result.stdout
+        assert "V1_LEGACY_UNSEALED" in result.stdout
         assert result.stderr == ""
     else:
         assert result.returncode == 1
