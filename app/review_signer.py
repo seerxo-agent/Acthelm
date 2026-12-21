@@ -83,6 +83,7 @@ REVIEW_PROVIDER = rg.REVIEW_PROVIDER       # the model CLI company-reasoner runs
 REVIEWER_ID = "codex"                  # the identity signed into the attestation; never a coder identity
 MAX_FINDINGS = 50                     # plaintext metadata only; the sealed answer keeps every finding
 MAX_ANSWER = 1_000_000                # bytes of the reasoner's response; a larger one is no answer
+LOG_HASH_CHUNK = 1 << 20              # the findings log is hashed in pieces: it may outgrow the signer's memory
 FINDINGS_LOG = "/var/lib/review-signer/findings.jsonl"   # the signer's own volume (compose); fixed like the reviewer
 NONCE_STORE = "/var/lib/review-signer/nonces.jsonl"      # used nonces, on the same volume
 REQUEST_FIELDS = {"packet", "issued_at", "request_signature"}
@@ -211,6 +212,14 @@ def _certificates(recipients: bytes) -> list[bytes]:
     if rest or not all(c.startswith(begin) and c.count(b"-----") == 2 for c in certs):
         return []
     return [c + end for c in certs]
+
+
+def _stream_sha256(stream) -> str:
+    """SHA-256 of the rest of a binary stream, read in bounded chunks: memory does not grow with the log."""
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(LOG_HASH_CHUNK), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
 
 
 def audit_recipient(cert_path, sig_path, founder_key: str | None) -> tuple[bytes, str] | None:
@@ -530,7 +539,7 @@ class Signer:
                 return
             os.lseek(fd, 0, os.SEEK_SET)
             with os.fdopen(os.dup(fd), "rb") as stream:
-                current = hashlib.sha256(stream.read()).hexdigest()
+                current = _stream_sha256(stream)
             if not self._recovery_valid(recovery, current):
                 return
             if not pending:

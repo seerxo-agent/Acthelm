@@ -23,9 +23,13 @@ These are observations, not replacement policy evidence.
 The signed live policy remains authoritative.
 
 The reviewer identity is unchanged on this deployment: the
-policy enrolls codex. The source at d8342f76 still names
-claude and claude-reviewer, while the installed signer signs
-as codex; this release makes the source match. The
+policy enrolls codex. The installed signer is not built
+from d8342f76: its code is exactly commit b90b008, which
+signs as codex, while the source at d8342f76 still names
+claude and claude-reviewer. This release makes the source
+match. `evidence/installed-v1-signer/` records the blob IDs
+read from the running signer and the exact difference from
+d8342f76 to the installed code. The
 activation preflight proves, before the old signer is
 stopped, that the new signer's key is the one the signed
 policy enrolls for the identity it signs as.
@@ -34,8 +38,9 @@ the protocol.
 
 How this release depends on the installed V1 code:
 
-- It is reviewed by the installed V1 gateway and signer,
-  not by anything in this diff. That binding review is the
+- It is reviewed by the installed V1 gateway (d8342f76) and
+  the installed signer (b90b008, above), not by anything in
+  this diff. That binding review is the
   compatibility test: unless it returns a valid, signed V1
   approval that the installed verifier accepts, nothing is
   applied, and the production state stays as it is.
@@ -536,9 +541,18 @@ and exclusive signer ownership. They do not authenticate
 the entire audit history or detect arbitrary deletion,
 replacement or storage rollback.
 
-Validation scans the existing findings log. Its cost grows
-with retained history; automated log rotation is not
-introduced by this change.
+Validation scans the existing findings log, twice per
+review (readiness and recording). Its time grows linearly
+with retained history; memory does not: the scan holds one
+record at a time, and founder recovery hashes the log in
+1 MiB pieces, because the signer runs in 256 MiB. The scan
+ran at about 450 MB/s on a developer machine, so even a log
+of many gigabytes takes seconds against a 900-second review
+timeout. Growth is bounded only by disk, as for the V1 log
+(45,755 bytes after 15 releases). A full disk makes the
+append fail, which fails closed. Automated log rotation is
+not introduced by this change; it is a founder retention
+decision (see "What encryption does and does not do").
 
 ### Operator inspection
 

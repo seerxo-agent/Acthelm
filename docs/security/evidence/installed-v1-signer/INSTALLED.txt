@@ -1,0 +1,21 @@
+Installed V1 review signer, observed read-only on the production host on 2026-12-21 (UTC)
+
+Container: company-review-signer
+Image tag: company-os-review-signer:b90b008d09d86b27d9a125a28cb2ce6b7372d30c
+Image ID: sha256:90a8ad93f6f0baf0e0d6e762f287373c93e4af47b372f19e3493ec601ae9f1ef
+
+Git blob IDs of the signer's code, read from the running container with `docker cp` (no exec, nothing changed):
+
+| File | Installed blob | At b90b008d09d86b27d9a125a28cb2ce6b7372d30c | At base d8342f76a7b80e8fbebd6999e1b140acfd370d79 |
+|---|---|---|---|
+| `app/__init__.py` | `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391` | identical | `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391` |
+| `app/redact.py` | `bf643c53977f66c9d1deab6554fa0fcb295a9581` | identical | `0b72abecbe549a176e68f051fec085ca5071b289` |
+| `app/release_gateway.py` | `07ce7995ac670fe295573f6dc6cd02155873c368` | identical | `d01792a7708d0416f888f8870ecc78eac632839b` |
+| `app/review_signer.py` | `e9cbb97148f97b7933177f1f96b79463715ccb83` | identical | `b07c408ca3e0cdd9fcc532d0d1f569df0db9727a` |
+
+The installed code is exactly commit b90b008d09d86b27d9a125a28cb2ce6b7372d30c. That commit is not an ancestor of the base: both descend from
+5894a091946c803f0c752383b9d157935c380aab ("release(r4a): ship the backend first; the Desk side stays at the running T2").
+
+base-to-installed.diff is `git diff d8342f76a7b80e8fbebd6999e1b140acfd370d79 b90b008d09d86b27d9a125a28cb2ce6b7372d30c -- app/__init__.py app/redact.py app/release_gateway.py app/review_signer.py`.
+It is the exact difference between the base source and the installed signer's code. Among other changes, the installed
+signer signs as `codex` (REVIEWER_ID), the identity policy v6 enrolls; the base source names `claude-reviewer`.

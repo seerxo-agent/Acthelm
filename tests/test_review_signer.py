@@ -2963,6 +2963,27 @@ def test_founder_recovery_resumes(k, tmp_path, monkeypatch):
     assert signer(k, Reasoner(), findings_log=str(log)).handle(request(k, packet(nonce="12" * 16)))[0] == 200
 
 
+def test_founder_recovery_hashes_the_log_in_bounded_reads(k, tmp_path, monkeypatch):
+    """The signer runs in 256 MiB and the log only grows: recovery must not read the whole log into memory."""
+    _, log = _blocked(k, tmp_path, monkeypatch)
+    monkeypatch.setattr(rs, "LOG_HASH_CHUNK", 64)
+    assert log.stat().st_size > 4 * rs.LOG_HASH_CHUNK              # many chunks, and the founder's digest still matches
+    sizes, real = [], rs._stream_sha256
+
+    def watched(stream):
+        read = stream.read
+
+        class Stream:
+            def read(self, n=-1):
+                sizes.append(n)
+                return read(n)
+        return real(Stream())
+    monkeypatch.setattr(rs, "_stream_sha256", watched)
+    s = signer(k, Reasoner(), findings_log=str(log), audit_recovery=_recovery(k, tmp_path, log))
+    assert s.handle(request(k, packet(nonce="ef" * 16)))[0] == 200
+    assert sizes and all(0 < n <= 64 for n in sizes)
+
+
 @pytest.mark.parametrize("case", ["not-founder", "stale", "forged-line"])
 def test_bad_recovery_refused(k, tmp_path, monkeypatch, case):
     _, log = _blocked(k, tmp_path, monkeypatch)
