@@ -1,0 +1,12 @@
+Production audit-log compatibility, read-only, 2026-12-21 (UTC), host seerxo-admin
+Candidate code 9a7da41ce03db4f8678b54158eb2200b5579cde6; image sha256:90c9ea0245dd517d3d0633cf2c24fdf4f01d8fb286af615a021b0308f52a952d
+
+Live log /var/lib/review-signer/findings.jsonl: 45755 bytes, mode 600, owner 10002:10002; no pending marker.
+Candidate scripts/audit_boundary.py describe_prefix on the live log:
+V1 PREFIX VALID: {"record_count": 49, "prefix_bytes": 45755, "prefix_sha256": "8dd70f77d2fdbf6f189a435b9e4828f4ab5b40a3438aad20e36acce53a9cc811"}
+The candidate image validating a root-only temporary copy (no network, read-only, all capabilities dropped, uid 10002):
+NEW SIGNER LOG VALIDATION: True AUDIT_FAILURE: False PENDING: False
+COPY_UNCHANGED (the copy was byte-identical afterwards, then deleted)
+
+Production at the time: ledger seq 15 at d8342f76, pending None, identity ok, release-gateway.timer inactive/disabled,
+no fence, production signer image sha256:90a8ad93... unchanged. No record content was printed or copied off the host.

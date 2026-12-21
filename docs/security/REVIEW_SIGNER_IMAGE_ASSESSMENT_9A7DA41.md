@@ -3,18 +3,15 @@
 ## Exact identity
 
 Build source (the tested release code):
-7b7ec3bec8acaa91c0bfab39c572e8efb5c4287f
+9a7da41ce03db4f8678b54158eb2200b5579cde6
 
 Source tree:
-d5dbac9dc7462493fdbca49de3ea5c15be0051de
+0aac12041532df2b0a92541c55c150099906ee00
 
 Native linux/amd64 image:
-sha256:40f5ffb6e3cb9d31b8ebdc784290b320deda952f8cd57ab9655a284aeb4bcca3
+sha256:90c9ea0245dd517d3d0633cf2c24fdf4f01d8fb286af615a021b0308f52a952d
 
-Evidence: evidence/signer-7b7ec3b/ (EVIDENCE.sha256 binds every file there).
-
-The release code is 2929ef1, which differs from this build source only in files that are not signer image build
-inputs (`scripts/read-review-findings.py`, two test files and documentation). The image is therefore unchanged.
+Evidence: evidence/signer-9a7da41/ (EVIDENCE.sha256 binds every file there).
 
 It was built with `docker buildx build --no-cache --target review-signer` from a clean `git archive` of the build
 source, natively on Linux x86_64, with the classic image store, so the image ID is the config digest. The base image
@@ -23,7 +20,7 @@ and REVIEW_SIGNER_IMAGE_ASSESSMENT.md concern earlier images; they are historica
 
 ## Vulnerability inventory
 
-Trivy 0.77.0. The scanner database is the one recorded in scanner-version.txt (updated 2026-12-20). It was refreshed
+Trivy 0.77.0. The scanner database is the one recorded in scanner-version.txt (updated 2026-12-21). It was refreshed
 before the scan, the scan ran with `--skip-db-update`, and the version was checked again afterwards.
 
 Unsuppressed findings:
@@ -32,21 +29,21 @@ Unsuppressed findings:
 - High: 60
 - Medium: 114
 - Low: 94
-- Unknown: 11
-- Total: 280
+- Unknown: 20
+- Total: 289
 
 The scanner reported a fixed package version for 0 findings. There are 22 unique Critical/High
-identifiers, listed with package and installed version in evidence/signer-7b7ec3b/cve-assessment-input.json:
+identifiers, listed with package and installed version in evidence/signer-9a7da41/cve-assessment-input.json:
 
 CVE-2025-69720, CVE-2026-106553, CVE-2026-106555, CVE-2026-106583, CVE-2026-119373, CVE-2026-119374, CVE-2026-119379, CVE-2026-119586, CVE-2026-137717, CVE-2026-154739, CVE-2026-154740, CVE-2026-16742, CVE-2026-54369, CVE-2026-59999, CVE-2026-60000, CVE-2026-60002, CVE-2026-76642, CVE-2026-78408, CVE-2026-78409, CVE-2026-78410, CVE-2026-91094, CVE-2026-9538
 
 Compared with the previous candidate image, scanned with the same database:
 
 ```text
-PREVIOUS_IMAGE sha256:772442b5cff50aa2d4661baaf091116164fe89efc5bda5aeffe9b9e2fca52b03 (database updated 2026-12-20)
-CURRENT_IMAGE sha256:40f5ffb6e3cb9d31b8ebdc784290b320deda952f8cd57ab9655a284aeb4bcca3
-PREVIOUS_TOTAL 280
-CURRENT_TOTAL 280
+PREVIOUS_IMAGE sha256:40f5ffb6e3cb9d31b8ebdc784290b320deda952f8cd57ab9655a284aeb4bcca3 (rescanned with the same database, updated 2026-12-21)
+CURRENT_IMAGE sha256:90c9ea0245dd517d3d0633cf2c24fdf4f01d8fb286af615a021b0308f52a952d
+PREVIOUS_TOTAL 289
+CURRENT_TOTAL 289
 ADDED 0
 REMOVED 0
 UNIQUE_CRITICAL_HIGH 22
@@ -86,8 +83,11 @@ Vulnerability database history for the Seq16 signer images (Trivy 0.77.0, unchan
 2026-12-20 database: image sha256:cabc7863... (be378b1) 280 findings, identical to 7b09ba0d
 2026-12-20 database: image sha256:f8a6bb7a... (b64671d) 280 findings, identical to cabc7863
 2026-12-20 database: image sha256:772442b5... (c607667) 280 findings, identical to f8a6bb7a
-2026-12-20 database: this image (7b7ec3b) 280 findings, identical to 772442b5 (cve-parity.log)
-New CRITICAL/HIGH identifiers from the 2026-12-20 database:
+2026-12-20 database: image sha256:40f5ffb6... (7b7ec3b) 280 findings, identical to 772442b5
+2026-12-21 database: the same 40f5ffb6 image rescanned gives 289 findings (added 9, removed 0); all nine are
+  libsqlite3-0 3.46.1-7+deb13u2, severity UNKNOWN, no fixed version (CVE-2026-156327 to CVE-2026-156335)
+2026-12-21 database: this image (9a7da41) 289 findings, identical to that rescan (cve-parity.log)
+New CRITICAL/HIGH identifiers from the 2026-12-20 database (none added on 2026-12-21):
 CVE-2026-154739 libsqlite3-0 3.46.1-7+deb13u2 HIGH, no fixed version reported
 CVE-2026-154740 libsqlite3-0 3.46.1-7+deb13u2 HIGH, no fixed version reported
 scanner-version.txt is recorded after the database refresh and before the scan, which runs with --skip-db-update;
@@ -101,18 +101,23 @@ No vulnerability is claimed to be remediated, and no earlier founder acceptance 
 CVE-2026-154739 and CVE-2026-154740 have never been accepted. The absence of a scanner-reported fix does not
 establish that no upstream remediation exists.
 
-## Exposure of the two new SQLite findings
+## Exposure of the SQLite findings
 
 | CVE | Package | Severity | Scanner description (summary) |
 |---|---|---|---|
 | CVE-2026-154739 | libsqlite3-0 3.46.1-7+deb13u2 | HIGH | Heap buffer overflow in FTS5 NEAR queries (`fts5ExprNearIsMatch`); needs an attacker able to execute SQL on FTS5 tables with pgsz=65536 |
 | CVE-2026-154740 | libsqlite3-0 3.46.1-7+deb13u2 | HIGH | Heap buffer overflow in `fts5MergePrefixLists`; needs a malicious database file or SQL that builds a malformed FTS5 index, then a prefix MATCH query |
+| CVE-2026-156327 to CVE-2026-156335 | libsqlite3-0 3.46.1-7+deb13u2 | UNKNOWN | Nine findings added by the 2026-12-21 database; no severity, description or fixed version yet. The scanner titles name defects in SQLite's SQL engine and extensions (NULL dereference, uncontrolled recursion incl. R-Tree, FTS3/4/5 memory leaks and divide by zero, integer overflow in `qrfEscape`, hidden columns), all "before 3.55.0" |
 
-Both need a process that loads SQLite and either runs attacker-influenced SQL or opens an attacker-supplied database.
+The two HIGH findings need a process that loads SQLite and either runs attacker-influenced SQL or opens an
+attacker-supplied database. By their titles the nine new findings are likewise defects reached only through SQLite
+executing SQL; that is the scanner's title text, not an analysis of each defect.
 The signer was measured on this exact image, natively on Linux x86_64, isolated (no network, read-only, all
-capabilities dropped, uid 10002). The probe imported the signer and then ran the full native signer integration (a
-complete review cycle: nonce store, reviewer exchange, strict answer validation, recording, CMS sealing, signing)
-inside the same Python process. Evidence: evidence/exposure-7b7ec3b/ (EXPOSURE.sha256 binds the image ID, the probe,
+capabilities dropped, uid 10002). The probe runs the full native signer integration, which starts the real signer
+(`python -m app.review_signer`) as a subprocess and takes it through complete review cycles: nonce store, reviewer
+exchange, strict answer validation, recording, CMS sealing and signing. Throughout, a watcher thread reads
+`/proc/<pid>/maps` of every process in the container every 10 ms. A shared library stays mapped until its process
+exits, so a signer that ever loaded SQLite would be seen. Evidence: evidence/exposure-9a7da41/ (EXPOSURE.sha256 binds the image ID, the probe,
 the integration harness and the log).
 
 ```text
@@ -120,18 +125,22 @@ IMAGE_SQLITE_FILES ['/usr/lib/x86_64-linux-gnu/libsqlite3.so.0', '/usr/lib/x86_6
 LINKS_LIBSQLITE3 /usr/bin/openssl False
 LINKS_LIBSQLITE3 /usr/bin/ssh-keygen False
 LINKS_LIBSQLITE3 /usr/local/bin/python False
-AFTER_IMPORT sqlite_modules [] maps False
+GIT_IN_IMAGE False
 SIGNER INTEGRATION REHEARSAL: PASS
-AFTER_FULL_REVIEW_REHEARSAL exit 0 sqlite_modules [] maps False
+REHEARSAL_EXIT 0
+PROCESSES_OBSERVED 69
+SIGNER_PROCESSES_OBSERVED 1 ['/usr/local/bin/python -m app.review_signer']
+PROBE_PROCESS_SQLITE_MODULES [] MAPS False
+ANY_OTHER_PROCESS_MAPPED_LIBSQLITE3 False
 ```
 
 - The library is present on disk (it is a dependency of the base image's Python `_sqlite3` extension).
 - No executable the signer starts links it: `openssl` (x509 and cms) and `ssh-keygen` do not. `git` is not in the
   image.
-- The signer process never imports `sqlite3` and never maps `libsqlite3`, after import and after a full review cycle.
+- No process in the container, the signer subprocess included, mapped `libsqlite3` at any point of the run.
 - The signer has no code path that opens a database or executes SQL.
 
-So on the signer's runtime path these two findings are not reachable. This is a measurement of the code paths
+So on the signer's runtime path none of these SQLite findings is reachable. This is a measurement of the code paths
 exercised here, not a proof for every possible future code change. Removing the library from the image is not done
 in V1 (DEC-005 freeze; it would change the pinned base image). This assessment does not accept the risk: that is the
 founder's decision when signing provenance.
@@ -139,7 +148,7 @@ founder's decision when signing provenance.
 ## Native runtime evidence
 
 ```text
-2026-12-21T05:58:18Z
+2026-12-21T08:08:32Z
 NATIVE SOCKET: PASS
 MISSING AUDIT RECIPIENT REFUSAL (HTTP 503): PASS
 NON-ROOT UID 10002: PASS
