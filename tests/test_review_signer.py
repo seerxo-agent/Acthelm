@@ -3093,6 +3093,42 @@ def test_a_statement_signed_before_a_crash_never_clears_it(k, tmp_path, monkeypa
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "hardlink", "group-readable"])
+def test_an_unsafe_marker_is_never_read_and_never_hangs(k, tmp_path, kind):
+    """The marker is hashed only as a private regular file of the signer: anything else refuses (503) at once."""
+    log = tmp_path / "findings.jsonl"
+    assert signer(k, Reasoner(), findings_log=str(log)).handle(request(k))[0] == 200
+    marker = tmp_path / "findings.jsonl.pending"
+    if kind == "fifo":
+        os.mkfifo(marker, 0o600)
+    elif kind == "symlink":
+        (tmp_path / "elsewhere").write_bytes(b"audit transaction pending x\n")
+        marker.symlink_to(tmp_path / "elsewhere")
+    else:
+        marker.write_bytes(b"audit transaction pending x\n")
+        marker.chmod(0o600 if kind == "hardlink" else 0o640)
+        if kind == "hardlink":
+            os.link(marker, tmp_path / "second-link")
+    statement = _recovery(k, tmp_path, log) if kind != "fifo" else _recovery_named(k, tmp_path, log, "0" * 64)
+    s = signer(k, Reasoner(), findings_log=str(log), audit_recovery=statement)
+    done = []
+    worker = threading.Thread(target=lambda: done.append(s.handle(request(k, packet(nonce="ef" * 16)))[0]),
+                              daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive() and done == [503]
+
+
+def _recovery_named(k, tmp_path, log, marker_sha256):
+    path = tmp_path / "audit-recovery.json"
+    statement = json.dumps({"action": rs.AUDIT_RECOVERY_ACTION,
+                            "findings_log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
+                            "pending_marker_sha256": marker_sha256}).encode()
+    path.write_bytes(statement)
+    (tmp_path / "audit-recovery.json.sig").write_text(rg.sign(statement, k["founder"][0], rs.NS_AUDIT_RECOVERY))
+    return str(path)
+
+
 def test_each_pending_marker_is_unique(k, tmp_path, monkeypatch):
     log = tmp_path / "findings.jsonl"
     seen = set()

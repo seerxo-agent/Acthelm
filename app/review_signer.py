@@ -607,12 +607,18 @@ class Signer:
         )
 
     def _findings_pending_sha256(self) -> str | None:
-        """The pending marker's sha256 (bounded read, never through a link), or None if it cannot be read safely."""
+        """The pending marker's sha256 (bounded read, never through a link), or None if it cannot be read safely:
+        only a regular file owned by this uid, private to it, with one link (as _open_log); O_NONBLOCK so a FIFO
+        planted at the path fails at once instead of blocking the signer."""
         try:
-            fd = os.open(self._findings_pending(), os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(self._findings_pending(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
             return None
         try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077):
+                return None
             data = os.read(fd, 4097)
         except OSError:
             return None
@@ -650,6 +656,7 @@ class Signer:
             # A fresh random value: the founder's recovery statement names this marker's sha256, so it resolves
             # exactly this crash and no later one.
             _write_all(fd, f"audit transaction pending {secrets.token_hex(32)}\n".encode())
+            os.fsync(fd)                     # the founder's statement names these bytes: they must survive a crash
         finally:
             os.close(fd)
         self._sync_findings_directory()
