@@ -1,0 +1,22 @@
+Installed V1 release host and gateway, observed read-only on the production host on 2026-12-21 (UTC)
+
+The systemd units run `python3 -E -s -m app.release_host` in /usr/local/lib/release-host and
+`python3 -E -s -m app.release_gateway_service` in /usr/local/lib/release-gateway. Each `app` links to the active bundle:
+
+- `/usr/local/lib/release-host` -> `/usr/local/lib/release-host/bundles/d8342f76a7b8-6je7ezu5`
+- `/usr/local/lib/release-gateway` -> `/usr/local/lib/release-gateway/bundles/d8342f76a7b8-x0w07yaw`
+
+Git blob IDs of every Python file in the active bundles (read with cat; nothing changed):
+
+| Bundle | File | Installed blob | At base d8342f76a7b80e8fbebd6999e1b140acfd370d79 |
+|---|---|---|---|
+| `/usr/local/lib/release-host` | `app/__init__.py` | `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391` | identical |
+| `/usr/local/lib/release-host` | `app/release_gateway.py` | `d01792a7708d0416f888f8870ecc78eac632839b` | identical |
+| `/usr/local/lib/release-host` | `app/release_host.py` | `c115ce9c7812565cc7255a497e32a05550f4b589` | identical |
+| `/usr/local/lib/release-host` | `app/release_identity.py` | `4f11655df4bd7739b1573bf54053382daeac3f27` | identical |
+| `/usr/local/lib/release-gateway` | `app/__init__.py` | `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391` | identical |
+| `/usr/local/lib/release-gateway` | `app/release_gateway.py` | `d01792a7708d0416f888f8870ecc78eac632839b` | identical |
+| `/usr/local/lib/release-gateway` | `app/release_gateway_service.py` | `6e54cc7f08a0c418feff912b8081b2f1041186ae` | identical |
+
+Every installed host and gateway file is identical to the base. The release is reviewed by this gateway and
+the signer recorded in INSTALLED.txt, and applied by this host.

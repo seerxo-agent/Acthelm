@@ -40,7 +40,10 @@ How this release depends on the installed V1 code:
 
 - It is reviewed by the installed V1 gateway (d8342f76) and
   the installed signer (b90b008, above), not by anything in
-  this diff. That binding review is the
+  this diff. The installed host and gateway bundles were
+  read on the host: every file is identical to d8342f76
+  (`evidence/installed-v1-signer/INSTALLED_HOST_GATEWAY.txt`;
+  `INSTALLED.sha256` there binds the three records). That binding review is the
   compatibility test: unless it returns a valid, signed V1
   approval that the installed verifier accepts, nothing is
   applied, and the production state stays as it is.
@@ -541,11 +544,16 @@ and exclusive signer ownership. They do not authenticate
 the entire audit history or detect arbitrary deletion,
 replacement or storage rollback.
 
-Validation scans the existing findings log, twice per
-review (readiness and recording). Its time grows linearly
-with retained history; memory does not: the scan holds one
-record at a time, and founder recovery hashes the log in
-1 MiB pieces, because the signer runs in 256 MiB. The scan
+Validation scans the existing findings log up to three
+times per review (the recovery check, readiness and
+recording), plus one hashing pass when founder recovery
+applies. Its time grows linearly with retained history;
+memory does not grow with the number of records: the scan
+holds one line at a time, and founder recovery hashes the
+log in 1 MiB pieces, because the signer runs in 256 MiB. A
+single line is not size-limited: a damaged log with one
+enormous line would exhaust the signer's memory and stop
+it, which refuses reviews (fails closed). The scan
 ran at about 450 MB/s on a developer machine, so even a log
 of many gigabytes takes seconds against a 900-second review
 timeout. Growth is bounded only by disk, as for the V1 log
