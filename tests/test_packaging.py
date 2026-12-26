@@ -68,6 +68,17 @@ def test_a_cancelled_review_is_final_not_pending_forever():
     assert again["status"] == "FAILED" and again["reasons"] == ["review cancelled"] and _tasks(db) == 1
 
 
+def test_a_blocked_review_is_pending_and_carries_its_stored_error():
+    db = _db()
+    a = packaging.submit(db, "2026-10-01-titanic", "Titanic's Last Night", "ICE AHEAD", HISTORY)
+    task = db.execute(select(models.Task)).scalar_one()
+    task.status = enums.TaskStatus.BLOCKED
+    task.error = "provider unavailable"
+    db.commit()
+    st = packaging.status(db, a["job"], a["hash"])
+    assert st["status"] == "PENDING" and st["reasons"] == ["provider unavailable"] and st["task"] == task.key
+
+
 def test_worker_review_reaches_the_publish_gate():
     db = _db()
     out = packaging.submit(db, "2026-10-01-titanic", "Titanic's Last Night", "ICE AHEAD", HISTORY)
